@@ -1094,6 +1094,8 @@
     "flow_not_editable": "This workflow is read-only. Create an editable copy first.",
     "name_already_exists": "Name already exists",
     "username_already_exists": "Username already exists",
+    "setup_already_completed": "Setup is already complete. Sign in with an existing account.",
+    "admin_delete_forbidden": "Administrator accounts cannot be deleted.",
     "pattern_already_exists": "Pattern already exists",
     "scan_in_progress": "A scan is in progress. Try again later.",
     "incorrect_password": "Incorrect password",

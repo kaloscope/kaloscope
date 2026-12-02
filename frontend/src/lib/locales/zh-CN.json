@@ -1094,6 +1094,8 @@
     "flow_not_editable": "工作流为只读，请先创建可编辑副本",
     "name_already_exists": "该名称已存在",
     "username_already_exists": "该用户名已存在",
+    "setup_already_completed": "此实例已完成设置，请使用已有账号登录",
+    "admin_delete_forbidden": "不能删除管理员账户",
     "pattern_already_exists": "该匹配模式已存在",
     "scan_in_progress": "扫描进行中，请稍后重试",
     "incorrect_password": "密码错误",

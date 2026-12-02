@@ -1,8 +1,9 @@
-"""Tests for user preferences and history retention."""
+"""Tests for accounts, user preferences, and history retention."""
 
 import asyncio
+import sqlite3
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
@@ -11,9 +12,9 @@ import pytest
 from pydantic import ValidationError
 from sanic import Sanic
 from sanic.response import BaseHTTPResponse
-from tortoise import timezone
+from tortoise import connections, timezone
 
-from app.core.exceptions import error_handler
+from app.core.exceptions import KaloscopeException, error_handler
 from app.core.middleware import SessionHolder, on_request, on_response
 from app.models.user import (
     HistoryEntry,
@@ -48,7 +49,7 @@ async def _client(
     app = Sanic(f"user_{uuid4().hex}", configure_logging=False, dumps=dumps)
     app.config.AUTO_EXTEND = False
     app.config.TOUCHUP = False
-    app.config.AUTH_EXCLUDE_PATHS = ["/auth/login"]
+    app.config.AUTH_EXCLUDE_PATHS = ["/auth/login", "/user/count", "/user/create_admin"]
     app.config.TOKEN_EXPIRATION_HOURS = 1
     app.shared_ctx.sessions = {}
     monkeypatch.setattr(UserService, "app_config", classmethod(lambda cls: app.config))
@@ -258,14 +259,180 @@ def test_profile_role(monkeypatch, role):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("existing_member", [False, True])
+def test_first_setup(monkeypatch, existing_member):
+    async def run():
+        async with memory_db(), _client(monkeypatch) as (client, _):
+            form = {
+                "username": "First",
+                "password": "sample-pass",
+                "confirm_pwd": "sample-pass",
+            }
+            if existing_member:
+                await User.create(
+                    username="Member", password="unused", role=UserRole.USER
+                )
+            else:
+                response = await client.post("/_api/user/create_admin", data=form)
+                assert response.status_code == 204
+                account = await User.get(username="First")
+                assert account.role == UserRole.ADMIN and account.password == encrypt(
+                    "sample-pass"
+                )
+
+            response = await client.post(
+                "/_api/user/create_admin", data=form | {"username": "Later"}
+            )
+
+            assert response.status_code == 409
+            assert response.json()["message"] == "setup_already_completed"
+            assert await User.all().count() == 1
+            assert not await User.exists(username="Later")
+
+    asyncio.run(run())
+
+
+def test_concurrent_setup():
+    async def run():
+        async with memory_db():
+            names = ["First", "Second"]
+            results = await asyncio.gather(
+                *(
+                    UserService.create_initial_admin(name, "sample-pass")
+                    for name in names
+                ),
+                return_exceptions=True,
+            )
+            winner = await User.get()
+            assert winner.role == UserRole.ADMIN
+            assert results.count(None) == 1
+            assert names[results.index(None)] == winner.username
+            (conflict,) = (result for result in results if result is not None)
+            assert isinstance(conflict, KaloscopeException)
+            assert (
+                conflict.status_code == 409
+                and conflict.message == "setup_already_completed"
+            )
+
+    asyncio.run(run())
+
+
+def test_setup_competing_writer(tmp_path):
+    async def run():
+        path = tmp_path / "accounts.sqlite3"
+        async with memory_db(f"sqlite://{path}"):
+            started = asyncio.Event()
+            loop = asyncio.get_running_loop()
+
+            def observe(sql):
+                if '"user"' in sql:
+                    loop.call_soon_threadsafe(started.set)
+
+            async with connections.get("default").acquire_connection() as connection:
+                await connection.set_trace_callback(observe)
+            with closing(sqlite3.connect(path)) as other:
+                other.execute(
+                    "INSERT INTO user (username, password, role) VALUES (?, ?, ?)",
+                    ("First", "unused", "admin"),
+                )
+                setup = asyncio.create_task(
+                    UserService.create_initial_admin("Second", "sample-pass")
+                )
+                try:
+                    await asyncio.wait_for(started.wait(), timeout=3)
+                finally:
+                    other.commit()
+                    with pytest.raises(KaloscopeException) as error:
+                        await setup
+
+            assert (
+                error.value.status_code == 409
+                and error.value.message == "setup_already_completed"
+            )
+            assert await User.all().values_list("username", flat=True) == ["First"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "other_admin", [False, True], ids=["last-admin", "second-admin"]
+)
+def test_protected_accounts(monkeypatch, other_admin):
+    async def run():
+        async with memory_db(), _client(monkeypatch) as (client, app):
+            roles = {"Owner": UserRole.ADMIN, "Member": UserRole.USER}
+            if other_admin:
+                roles["Other"] = UserRole.ADMIN
+            accounts = {}
+            tokens = {}
+            for name, role in roles.items():
+                accounts[name] = await User.create(
+                    username=name, password=encrypt("sample-pass"), role=role
+                )
+                login = await client.post(
+                    "/_api/auth/login",
+                    data={"username": name, "password": "sample-pass"},
+                )
+                tokens[name] = login.json()["data"]["token"]
+            target = accounts["Other" if other_admin else "Owner"]
+            for ids in ([target.id], [accounts["Member"].id, target.id]):
+                response = await client.post(
+                    "/_api/user/delete",
+                    json={"ids": ids},
+                    headers={"Authorization": f"Bearer {tokens['Owner']}"},
+                )
+                assert response.status_code == 403
+                assert response.json()["message"] == "admin_delete_forbidden"
+                assert set(await User.all().values_list("username", flat=True)) == set(
+                    roles
+                )
+                assert set(app.shared_ctx.sessions) == set(tokens.values())
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("caller", ["anonymous", "member", "demoted"])
+def test_delete_requires_admin(monkeypatch, caller):
+    async def run():
+        async with memory_db(), _client(monkeypatch) as (client, _):
+            target = await User.create(
+                username="Member", password="unused", role=UserRole.USER
+            )
+            headers = {}
+            if caller != "anonymous":
+                actor = await User.create(
+                    username="Actor",
+                    password=encrypt("sample-pass"),
+                    role=UserRole.ADMIN if caller == "demoted" else UserRole.USER,
+                )
+                login = await client.post(
+                    "/_api/auth/login",
+                    data={"username": actor.username, "password": "sample-pass"},
+                )
+                headers["Authorization"] = f"Bearer {login.json()['data']['token']}"
+                if caller == "demoted":
+                    await User.filter(id=actor.id).update(role=UserRole.USER)
+            response = await client.post(
+                "/_api/user/delete", json={"ids": [target.id]}, headers=headers
+            )
+
+            assert response.status_code == (401 if caller == "anonymous" else 403)
+            assert await User.exists(id=target.id)
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("via_route", [True, False])
 def test_deleted_sessions(monkeypatch, via_route):
     async def run():
         async with memory_db(), _client(monkeypatch) as (client, app):
             password = "test-password"
-            for name in ("removed", "keeper"):
+            removed_role = UserRole.USER if via_route else UserRole.ADMIN
+            for name, role in (("removed", removed_role), ("keeper", UserRole.ADMIN)):
                 await User.create(
-                    username=name, password=encrypt(password), role=UserRole.ADMIN
+                    username=name,
+                    password=encrypt(password),
+                    role=role,
                 )
             sessions = app.shared_ctx.sessions
             tokens = []
@@ -284,6 +451,7 @@ def test_deleted_sessions(monkeypatch, via_route):
                 )
                 assert response.is_success
                 assert set(sessions) == {keeper}
+                assert await User.filter(role=UserRole.ADMIN).count() == 1
             else:
                 await User.filter(id=account_id).delete()
 
