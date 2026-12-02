@@ -1,6 +1,10 @@
 import asyncio
 import base64
+import os
+import signal
+import subprocess
 import uuid
+from contextlib import suppress
 from fnmatch import fnmatch
 from functools import cached_property
 from multiprocessing.synchronize import Event, Lock
@@ -8,7 +12,8 @@ from pathlib import Path
 from typing import Any
 
 import aiofiles
-from git import Git, GitError, InvalidGitRepositoryError
+from git import Git, GitCommandError, GitError, InvalidGitRepositoryError
+from git.cmd import safer_popen
 from git.repo import Repo
 from sanic import Sanic
 from sanic.log import Colors, logger
@@ -17,10 +22,10 @@ from tortoise import timezone
 
 from app.core.config import KaloscopeConfig
 from app.core.constants import ENCODING
+from app.core.network import build_proxy_url
 from app.models.flow import FlowRepository, FlowTemplate
 from app.models.network import ProxyProtocol, URLRule
 from app.utils import json
-from app.utils.crypto import xor_decrypt
 
 _GIT_SYNC_TIMEOUT = 30
 """The timeout for Git operations in seconds."""
@@ -89,11 +94,11 @@ class RepoFetcher:
             pass
 
 
-async def _proxy_environment(url: str) -> dict[str, str]:
-    """Build Git proxy environment variables for a repository URL.
+async def _proxy_environment(repo: FlowRepository) -> dict[str, str]:
+    """Build Git proxy environment variables for a workflow repository.
 
     Args:
-        url: Repository URL to match against the proxy rules.
+        repo: Repository whose remote URL selects the proxy rule.
 
     Returns:
         A dict of proxy environment variables for Git, or an empty dict.
@@ -110,22 +115,14 @@ async def _proxy_environment(url: str) -> dict[str, str]:
 
     for rule in proxy_rules:
         pattern = p if (p := rule.pattern).endswith("*") else p + "*"
-        if not fnmatch(url, pattern) or not rule.proxy:
+        if not fnmatch(repo.repo_url, pattern) or not rule.proxy:
             continue
 
         proxy = rule.proxy
-        if (username := proxy.username) and (password := proxy.password):
-            password = xor_decrypt(password)
-            proxy_url = f"http://{username}:{password}@{proxy.host}:{proxy.port}"
-        else:
-            proxy_url = f"http://{proxy.host}:{proxy.port}"
-
         logger.info(
-            f"Using proxy {Colors.BLUE}%s{Colors.END} for repository:"
-            f"{Colors.GREEN} %s{Colors.END}",
-            proxy_url,
-            url,
+            "Using proxy %s for workflow repository %s", proxy.name, repo.repo_name
         )
+        proxy_url = build_proxy_url(proxy)
         return {"HTTP_PROXY": proxy_url, "HTTPS_PROXY": proxy_url}
 
     return {}
@@ -140,7 +137,8 @@ async def fetch_origin(repo: FlowRepository):
     repo_dir = Path(KaloscopeConfig.get_workspace("repositories"))
     repo_path = repo_dir / repo.repo_name
     repo_path.mkdir(parents=True, exist_ok=True)
-    proxy_env = await _proxy_environment(repo.repo_url)
+    proxy_env = await _proxy_environment(repo)
+    operation = "pull"
     try:
         try:
             # try to pull the latest changes from the remote repository
@@ -151,17 +149,24 @@ async def fetch_origin(repo: FlowRepository):
             )
         except InvalidGitRepositoryError:
             # if the path is not a valid git repository, clone it
+            operation = "clone"
             await asyncio.to_thread(_clone_origin, repo.repo_url, repo_path, proxy_env)
             logger.info(
-                f"Cloned repository from %s to: {Colors.GREEN}%s{Colors.END}",
-                repo.repo_url,
+                f"Cloned repository %s to: {Colors.GREEN}%s{Colors.END}",
+                repo.repo_name,
                 repo_path,
             )
-    except GitError:
+    except (GitError, OSError, subprocess.TimeoutExpired) as error:
+        detail = type(error).__name__
+        if isinstance(error, GitCommandError) and isinstance(error.status, int):
+            detail = f"{detail}, exit code {error.status}"
+        elif isinstance(error, subprocess.TimeoutExpired):
+            detail = f"timeout after {error.timeout} seconds"
         logger.error(
-            f"Failed to synchronize the repository: {Colors.RED}%s{Colors.END}",
+            f"Failed to %s workflow repository {Colors.RED}%s{Colors.END} (%s)",
+            operation,
             repo.repo_name,
-            exc_info=True,
+            detail,
         )
 
     # scan the directory for changes
@@ -172,33 +177,80 @@ async def fetch_origin(repo: FlowRepository):
     await repo.save()
 
 
-def _pull_origin(repo_path: Path, proxy_env: dict[str, str]):
+def _run_git(
+    args: list[str], proxy_env: dict[str, str], *, cwd: Path | None = None
+) -> None:
+    """Run a bounded Git command without capturing credential-bearing output.
+
+    Git and its helpers can echo proxy credentials on either output stream.
+    A private POSIX process group allows the timeout to stop remote helpers too.
+
+    Args:
+        args: Git subcommand and its arguments.
+        proxy_env: Selected proxy variables to overlay on the child environment.
+        cwd: Working tree for a pull, or `None` for a clone.
+
+    Raises:
+        GitCommandError: If Git returns a nonzero exit code.
+        OSError: If the Git executable cannot be started.
+        subprocess.TimeoutExpired: If the command exceeds the synchronization timeout.
+    """
+    command = [Git.GIT_PYTHON_GIT_EXECUTABLE or "git", *args]
+    with safer_popen(
+        command,
+        cwd=cwd,
+        env=os.environ | proxy_env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=os.name == "posix",
+    ) as process:
+        try:
+            status = process.wait(timeout=_GIT_SYNC_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            if os.name == "posix":
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+            else:
+                process.kill()
+            raise
+    if status:
+        raise GitCommandError(command, status)
+
+
+def _pull_origin(repo_path: Path, proxy_env: dict[str, str]) -> None:
     """Pull a repository with proxy settings and a bounded Git timeout.
 
     Args:
         repo_path: Existing local repository path.
         proxy_env: Git proxy environment variables.
+
+    Raises:
+        GitError: If the checkout is invalid or the pull fails.
+        OSError: If the Git executable cannot be started.
+        subprocess.TimeoutExpired: If the pull exceeds the synchronization timeout.
     """
-    repository = Repo(repo_path)
-    with repository.git.custom_environment(**proxy_env):
-        repository.remotes.origin.pull(kill_after_timeout=_GIT_SYNC_TIMEOUT)
+    with Repo(repo_path) as repository:
+        origin = repository.remotes.origin
+        Git.check_unsafe_protocols(origin.url)
+        _run_git(["pull", "--", origin.name], proxy_env, cwd=repo_path)
 
 
-def _clone_origin(repo_url: str, repo_path: Path, proxy_env: dict[str, str]):
+def _clone_origin(repo_url: str, repo_path: Path, proxy_env: dict[str, str]) -> None:
     """Clone a repository with proxy settings and a bounded Git timeout.
-
-    This intentionally uses the low-level Git clone command because `Repo.clone_from`
-    runs through `as_process=True`, where `kill_after_timeout` does not take effect.
 
     Args:
         repo_url: Remote repository URL.
         repo_path: Local checkout destination.
         proxy_env: Git proxy environment variables.
+
+    Raises:
+        GitError: If the protocol is unsafe or the clone fails.
+        OSError: If the Git executable cannot be started.
+        subprocess.TimeoutExpired: If the clone exceeds the synchronization timeout.
     """
     Git.check_unsafe_protocols(repo_url)
-    git = Git()
-    with git.custom_environment(**proxy_env):
-        git.clone("--", repo_url, str(repo_path), kill_after_timeout=_GIT_SYNC_TIMEOUT)
+    _run_git(["clone", "--", repo_url, str(repo_path)], proxy_env)
 
 
 async def scan_directory(path: Path, repo: str):

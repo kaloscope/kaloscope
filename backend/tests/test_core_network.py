@@ -17,7 +17,7 @@ from app.core.network import (
     PUBLIC_ONLY,
     NetworkTransport,
     PublicNetworkBackend,
-    _build_proxy_url,
+    build_proxy_url,
     public_address,
 )
 from app.models.network import HTTPProxy, ProxyProtocol
@@ -37,7 +37,7 @@ def test_encode_proxy_credentials():
     )
 
     assert (
-        _build_proxy_url(proxy)
+        build_proxy_url(proxy)
         == "http://user%40example.com:p%23ss%3Aword@proxy.example:8080"
     )
 
