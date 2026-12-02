@@ -440,7 +440,7 @@ class NetworkTransport(httpx.AsyncHTTPTransport):
             Response from the proxied request.
         """
 
-        proxy_url = _build_proxy_url(proxy)
+        proxy_url = build_proxy_url(proxy)
 
         # create or reuse the transport for the proxy
         transport = self._proxy_transports.get(proxy_url)
@@ -495,18 +495,18 @@ async def resolve_proxy(url: str) -> str | None:
             rule.pattern,
             proxy.name,
         )
-        return _build_proxy_url(proxy)
+        return build_proxy_url(proxy)
     return None
 
 
-def _build_proxy_url(proxy: HTTPProxy) -> str:
+def build_proxy_url(proxy: HTTPProxy) -> str:
     """Build a URL for `proxy`, including credentials when configured.
 
     Args:
         proxy: Proxy configuration to encode.
 
     Returns:
-        Proxy URL.
+        Connection URL with percent-encoded credentials when both are configured.
     """
     scheme = "socks5" if proxy.protocol == ProxyProtocol.SOCKS5 else "http"
     if (username := proxy.username) and (password := proxy.password):
