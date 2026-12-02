@@ -39,16 +39,19 @@
   }
 
   /**
-   * Mark the resources as favorite or not.
+   * Fill in the favorite status of the supplied resources.
    *
    * @param indexerId - Indexer ID.
    * @param rsrcs - Resources to mark.
+   * @param signal - Signal for cancelling a superseded lookup.
+   * @returns The resources with their favorite status.
    */
-  export async function markFavorites(indexerId: string | number, rsrcs: Resource[]) {
+  export async function markFavorites(indexerId: string | number, rsrcs: Resource[], signal?: AbortSignal) {
     const rsrcIds = rsrcs.map((r) => r.id).filter((id) => !!id);
     if (indexerId && rsrcIds.length > 0) {
       await api
         .post('user/favorite/list', {
+          signal,
           json: {
             page_num: 1,
             page_size: rsrcs.length,
@@ -58,7 +61,7 @@
         })
         .json<Resp<Page<Favorite>>>()
         .then(({ data }) => {
-          if (data && data.items) {
+          if (!signal?.aborted && data?.items) {
             const favorites = data.items.map((f) => f.rsrc_id);
             // update the resources with the favorite status
             rsrcs.forEach((r) => {

@@ -1,6 +1,5 @@
 <script lang="ts">
   import { registerAssistantContext } from '$lib/assistant/context';
-  import { page } from '$app/state';
   import { api } from '$lib/api';
   import { Container, DataView, Empty, HCell, Paginator, Search, SearchHit, markFavorites } from '$lib/components';
   import { _ } from '$lib/i18n';
@@ -8,7 +7,7 @@
   import { restorePosition, user } from '$lib/stores.svelte';
   import type { IndexerAuth, IndexerConfig, Page, Resource, Resp } from '$lib/types';
   import { fly } from '$lib/utils/motion';
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount, untrack } from 'svelte';
   import { fade } from 'svelte/transition';
   import { queryParameters, ssp } from 'sveltekit-search-params';
   import type { PageData } from './$types';
@@ -32,6 +31,7 @@
   type Tab = {
     id: string;
     name: string;
+    keyword: string;
     loading: boolean | null;
     resources: Resource[];
     coverRatio: string;
@@ -45,14 +45,29 @@
   let isEmpty: boolean = $derived(!query.keyword && Object.keys(tabs).length === 0);
   let activeId: string | null = $state(null);
   let transition: boolean = $state(false);
+  let requests: Record<string, AbortController> = {};
+  let currentKeyword: string | undefined;
+  let disposed = false;
 
   /**
-   * Search for resources.
+   * Cancel the pending indexer requests for the current search.
    */
-  function search() {
-    // clear the results
+  function cancelRequests() {
+    for (const request of Object.values(requests)) request.abort();
+    requests = {};
+  }
+
+  /**
+   * Start a search across the available indexers.
+   *
+   * @param keyword - Submitted keyword shared by this search and its pages.
+   */
+  function search(keyword: string) {
+    currentKeyword = keyword;
+    cancelRequests();
     tabs = {};
-    if (!query.keyword) {
+    if (!keyword) {
+      activeId = null;
       return;
     }
     for (const route of data.menus[1].routes) {
@@ -61,130 +76,110 @@
       if (!id) {
         continue;
       }
-      load(id, route.title);
+      load(id, keyword, route.title);
     }
     // record search history
     api.post('user/history/record', {
-      json: { rel_type: 'search', rel_id: 0, keyword: query.keyword }
+      json: { rel_type: 'search', rel_id: 0, keyword }
     });
   }
 
   /**
-   * Load tab resources.
+   * Load one indexer's page while its request is current.
    *
    * @param id - Indexer ID.
-   * @param name - Indexer name.
+   * @param keyword - Keyword submitted for this tab.
+   * @param name - Indexer name when opening a new tab.
+   * @returns A promise that settles after the page is loaded or superseded.
    */
-  async function load(id: string, name?: string) {
-    const reload = !!tabs[id];
-    let tab = reload ? tabs[id] : ({} as Tab);
+  async function load(id: string, keyword: string, name?: string): Promise<void> {
+    requests[id]?.abort();
+    const request = new AbortController();
+    requests[id] = request;
+    const { signal } = request;
+    let loadingTimer: number | undefined;
     let restored = false;
     try {
-      if (!reload && name) {
-        // load the indexer config
-        const config = (await api.get(`flow/indexer/${id}/config`).json<Resp<IndexerConfig>>()).data;
-        const { login } = config.auth ?? {};
-        const { display, keyword } = config.search ?? {};
-        // check if the global search is enabled
-        if (!keyword?.global) {
-          return;
+      if (name !== undefined) {
+        const { data: config } = await api.get(`flow/indexer/${id}/config`, { signal }).json<Resp<IndexerConfig>>();
+        if (signal.aborted || !config.search?.keyword?.global) return;
+        if (config.auth?.login?.required) {
+          const { data: auth } = await api.get(`flow/indexer/${id}/auth`, { signal }).json<Resp<IndexerAuth>>();
+          if (signal.aborted || auth?.name == null) return;
         }
-        // check if login is required
-        if (login?.required) {
-          const resp = await api.get(`flow/indexer/${id}/auth`).json<Resp<IndexerAuth>>();
-          if (!resp.data || resp.data.name === null || resp.data.name === undefined) {
-            return;
-          }
-        }
-        // create a new tab object
-        tab = {
-          id: id,
-          name: name,
+        const display = config.search.display;
+        restored = query.tab_id === id;
+        tabs[id] = {
+          id,
+          name,
+          keyword,
           loading: null,
           resources: [],
           total: null,
-          pageNum: 1,
-          pageSize: display?.page_size ?? 20,
+          pageNum: (restored && query.page_num) || 1,
+          pageSize: (restored && query.page_size) || (display?.page_size ?? 20),
           simpleMode: false,
           coverRatio: display?.cover_ratio ?? '16/9',
-          config: config
+          config
         };
-        // restore the tab state from the query parameters
-        if (query.tab_id === tab.id) {
-          activeId = tab.id;
-          if (query.page_num) {
-            tab.pageNum = query.page_num;
-          }
-          if (query.page_size) {
-            tab.pageSize = query.page_size;
-          }
-          restored = true;
-        }
-        tabs[id] = tab;
+        if (restored) activeId = id;
       }
-      // activate the first tab
-      if (activeId === null) {
-        activeId = id;
-      }
-      // set the loading state
-      tabs[id].loading = false;
-      setTimeout(() => {
-        if (tabs[id] && tabs[id].loading === false) {
-          tabs[id].loading = true;
-        }
+      const tab = tabs[id];
+      const { pageNum, pageSize } = tab;
+      activeId ??= id;
+      tab.loading = false;
+      loadingTimer = window.setTimeout(() => {
+        if (!signal.aborted) tab.loading = true;
       }, 500);
-      // load the resources
-      const resp = await api
+      const { data: results } = await api
         .post(`flow/graph/${id}/execute`, {
-          json: {
-            $start: 'search_start',
-            page_num: tab.pageNum,
-            page_size: tab.pageSize,
-            keyword: query.keyword
-          }
+          signal,
+          json: { $start: 'search_start', page_num: pageNum, page_size: pageSize, keyword }
         })
         .json<Resp<Page<Resource>>>();
-      if (!resp.data || !resp.data.items) {
+      if (signal.aborted) return;
+      if (!results?.items) {
         tab.resources = [];
         tab.total = null;
         return;
       }
-      tab.resources = await markFavorites(tab.id, resp.data.items);
-      if (resp.data.total === null || resp.data.total === undefined) {
-        tab.total = tab.resources.length;
-        tab.simpleMode = true;
-      } else {
-        tab.total = resp.data.total;
-        tab.simpleMode = false;
-      }
-      // update the URL query parameters
-      if (reload) {
-        query.tab_id = tab.id;
-        query.page_num = tab.pageNum;
-        query.page_size = tab.pageSize;
+      const resources = await markFavorites(id, results.items, signal);
+      if (signal.aborted) return;
+      tab.resources = resources;
+      tab.total = results.total ?? resources.length;
+      tab.simpleMode = results.total == null;
+      if (name === undefined && activeId === id) {
+        query.tab_id = id;
+        query.page_num = pageNum;
+        query.page_size = pageSize;
       }
     } catch (error) {
+      if (signal.aborted) return;
       console.error(error);
-      tab.resources = [];
-      tab.total = null;
-    } finally {
       if (tabs[id]) {
-        tabs[id] = tab;
-        tabs[id].loading = null;
+        tabs[id].resources = [];
+        tabs[id].total = null;
       }
-      if (restored) {
-        restorePosition(window);
+    } finally {
+      window.clearTimeout(loadingTimer);
+      if (!signal.aborted) {
+        delete requests[id];
+        if (tabs[id]) tabs[id].loading = null;
+        else if (activeId === id) activeId = Object.keys(tabs)[0] ?? null;
+        if (restored && activeId === id) restorePosition(window);
       }
     }
   }
 
-  onMount(() => {
-    const params = page.url.searchParams;
-    query.keyword = params.get('keyword') || '';
-    query.tab_id = params.get('tab_id');
-    query.page_num = Number(params.get('page_num')) || null;
-    query.page_size = Number(params.get('page_size')) || null;
-    search();
+  $effect(() => {
+    const keyword = query.keyword;
+    untrack(() => {
+      if (keyword !== currentKeyword) search(keyword);
+    });
+  });
+  onDestroy(() => {
+    disposed = true;
+    cancelRequests();
   });
   onMount(() =>
     registerAssistantContext(() => ({
@@ -208,14 +203,12 @@
     <Search
       manual
       label={$_('field.keyword')}
-      bind:value={query.keyword}
-      onsearch={() => {
-        if (Object.keys(tabs).length === 0) {
-          transition = !!query.keyword;
-        } else {
-          transition = !query.keyword;
-        }
-        search();
+      value={query.keyword}
+      onsearch={(keyword) => {
+        if (disposed) return;
+        transition = Object.keys(tabs).length === 0 ? !!keyword : !keyword;
+        if (keyword === currentKeyword) search(keyword);
+        else query.keyword = keyword;
       }}
       maxWidth="42rem"
       small={false}
@@ -276,7 +269,9 @@
                 size={tab.pageSize}
                 total={tab.total}
                 simpleMode={tab.simpleMode}
-                onchange={() => load(tab.id)}
+                onchange={() => {
+                  if (!disposed && tabs[tab.id] === tab) load(tab.id, tab.keyword);
+                }}
               />
             {/snippet}
           </DataView>
