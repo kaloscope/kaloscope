@@ -1,5 +1,8 @@
 import mimetypes
+from contextlib import ExitStack
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+from urllib.parse import urlsplit
 
 import aiofiles
 import httpx
@@ -10,6 +13,9 @@ from sanic_ext import validate
 
 from app.core.config import KaloscopeConfig
 from app.core.exceptions import ErrorCode, KaloscopeException
+from app.core.media.common import ContentError
+from app.core.media.raster import image_mime
+from app.utils.asyncio import write_in_thread
 from app.utils.proxy import (
     PROXY_RESPONSE_HEADERS,
     RemoteProxy,
@@ -19,6 +25,15 @@ from app.utils.proxy import (
 )
 
 image = Blueprint("image")
+_IMAGE_PREFIX_BYTES = 512
+_SNIFF_IMAGE_TYPES = {
+    "",
+    "application/octet-stream",
+    "image/gif",
+    "image/jpeg",
+    "image/png",
+    "image/webp",
+}
 
 
 def _image_path(relative: str) -> Path | None:
@@ -34,6 +49,72 @@ def _image_path(relative: str) -> Path | None:
     root = Path(KaloscopeConfig.get_workspace("images")).resolve()
     path = (root / relative).resolve()
     return path if path != root and path.is_relative_to(root) else None
+
+
+def _is_error_document(prefix: bytes, size: int, media_type: str) -> bool:
+    """Recognize HTML pages and short text errors returned for remote images.
+
+    Args:
+        prefix: Leading bytes of the response or legacy cache file.
+        size: Total decoded body size in bytes.
+        media_type: Media type declared by the upstream or inferred from the URL.
+
+    Returns:
+        Whether this is an HTML page or a short plain-text message in a binary slot.
+    """
+    prefix = prefix.removeprefix(b"\xef\xbb\xbf").lstrip()
+    if prefix.lower().startswith((b"<!doctype html", b"<html")):
+        return True
+    if (
+        media_type not in _SNIFF_IMAGE_TYPES
+        or size > _IMAGE_PREFIX_BYTES
+        or b"<" in prefix
+    ):
+        return False
+    return prefix.decode("utf-8", errors="surrogateescape").strip().isprintable()
+
+
+async def _store_image(
+    stream: ResponseStream, response: httpx.Response, target: Path, media_type: str
+) -> None:
+    """Stream a candidate image and atomically publish its completed body.
+
+    Args:
+        stream: Downstream response receiving decoded bytes.
+        response: Upstream full response with an unread body.
+        target: Final cache path shared by concurrent readers and writers.
+        media_type: Normalized upstream media type, or an empty string if omitted.
+    """
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with ExitStack() as cleanup:
+        with NamedTemporaryFile(
+            dir=target.parent, prefix=".image-", suffix=".tmp", delete=False
+        ) as temporary:
+            pending = Path(temporary.name)
+            cleanup.callback(pending.unlink, missing_ok=True)
+            prefix = bytearray()
+            async for chunk in response.aiter_bytes():
+                if len(prefix) < _IMAGE_PREFIX_BYTES:
+                    prefix.extend(chunk[: _IMAGE_PREFIX_BYTES - len(prefix)])
+                await write_in_thread(temporary.write, chunk)
+                await stream.write(chunk)
+            size = temporary.tell()
+        if not size or _is_error_document(bytes(prefix), size, media_type):
+            return
+        length = response.headers.get("content-length")
+        wire_size = (
+            response.num_bytes_downloaded
+            if response.headers.get("content-encoding")
+            else size
+        )
+        if length is not None and length.strip().lstrip("0") != str(wire_size):
+            return
+        if media_type in _SNIFF_IMAGE_TYPES:
+            try:
+                image_mime(bytes(prefix))
+            except ContentError:
+                return
+        pending.replace(target)
 
 
 @image.get("/<dir>/<filename:ext=jpg|jpeg|png|gif|webp>")
@@ -83,30 +164,32 @@ async def proxy_remote_image(
             account targets or is redirected to a non-public address.
     """
     url = query.url
-
-    # check if the URL starts with http:// or https://
-    http = url.lower().startswith("http://")
-    https = url.lower().startswith("https://")
-
-    # try to load the image from the local workspace, never from outside it
-    local_path = _image_path(url[7:] if http else url[8:] if https else url)
-    if (
-        local_path is not None
-        and local_path.is_file()
-        and local_path.stat().st_size > 0
-    ):
-        # guess the MIME type based on the file extension
-        mime_type, _ = mimetypes.guess_file_type(local_path)
+    remote = url.lower().startswith(("http://", "https://"))
+    local_path = _image_path(url.partition("://")[2] if remote else url)
+    cache_directives = {
+        token.strip().lower()
+        for token in request.headers.get("cache-control", "").split(",")
+    }
+    refresh = remote and bool(cache_directives & {"no-cache", "max-age=0"})
+    if not refresh and local_path is not None and local_path.is_file():
+        mime_type, _ = mimetypes.guess_file_type(
+            urlsplit(url).path if remote else local_path
+        )
         content_type = mime_type or "application/octet-stream"
         async with aiofiles.open(local_path, "rb") as f:
+            data = await f.read()
+        if data and not (
+            remote
+            and _is_error_document(data[:_IMAGE_PREFIX_BYTES], len(data), content_type)
+        ):
             return raw(
-                await f.read(),
+                data,
                 content_type=content_type,
                 headers={"Cache-Control": "max-age=31536000"},
             )
 
     # request the image from the URL if it is not a local file
-    if not (http or https):
+    if not remote:
         return empty(status=404)
 
     url, headers = remote_proxy_request(url, query.referer, query.ua, request.headers)
@@ -124,21 +207,34 @@ async def proxy_remote_image(
         try:
             async with proxy_stream(client, url, headers, public) as r:
                 stream.response.status = r.status_code
+                media_type = (
+                    r.headers.get("content-type", "").partition(";")[0].strip().lower()
+                )
+                full_image = (
+                    r.status_code == 200
+                    and "content-range" not in r.headers
+                    and (
+                        media_type.startswith("image/")
+                        or media_type in _SNIFF_IMAGE_TYPES
+                    )
+                )
+                cache_path = store_path if full_image else None
                 # copy the response headers to the stream response
                 for header in PROXY_RESPONSE_HEADERS:
-                    if store_path is not None and header == "content-encoding":
+                    if cache_path is not None and header == "content-encoding":
                         continue
                     if value := r.headers.get(header):
                         stream.response.headers[header.title()] = value
                 # iterate over the response content and write it to the stream
-                if store_path is not None:
-                    store_path.parent.mkdir(parents=True, exist_ok=True)
-                    async with aiofiles.open(store_path, "wb") as f:
-                        async for chunk in r.aiter_bytes():
-                            await stream.write(chunk)
-                            await f.write(chunk)
+                if cache_path is not None:
+                    await _store_image(stream, r, cache_path, media_type)
                 else:
-                    async for chunk in r.aiter_raw():
+                    chunks = (
+                        r.aiter_raw()
+                        if r.headers.get("content-encoding")
+                        else r.aiter_bytes()
+                    )
+                    async for chunk in chunks:
                         await stream.write(chunk)
         except httpx.RequestError as e:
             logger.error(
