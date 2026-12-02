@@ -46,6 +46,7 @@ from app.models.user import (
 from app.services.base import BaseService
 from app.services.flow import FlowGraphService
 from app.services.media import MediaItemService
+from app.services.review_common import reserve_writer
 from app.utils.crypto import encrypt
 from app.utils.dict import entries, remove
 
@@ -255,6 +256,46 @@ class UserService(BaseService[User], model=User):
         """
         prefs = preferences if isinstance(preferences, dict) else {}
         return prefs.get(key, cls.DEFAULT_PREFERENCES.get(key))
+
+    @classmethod
+    @atomic()
+    async def create_initial_admin(cls, username: str, password: str) -> None:
+        """Create the first administrator on an empty instance.
+
+        Args:
+            username: Administrator username.
+            password: Password submitted during setup.
+
+        Raises:
+            KaloscopeException: If any account already exists.
+        """
+        # reserve the SQLite writer even when the user table is empty
+        await reserve_writer(User.filter(id=0))
+        if await User.exists():
+            raise KaloscopeException(
+                ErrorCode.SETUP_ALREADY_COMPLETED, status_code=409, quiet=True
+            )
+        await cls.create(username, password, UserRole.ADMIN)
+
+    @classmethod
+    @atomic()
+    async def delete_accounts(cls, admin_id: int, user_ids: set[int]) -> None:
+        """Delete a batch of ordinary accounts on behalf of a current administrator.
+
+        Args:
+            admin_id: Account identified by the administrator session.
+            user_ids: Selected account IDs. Missing IDs are ignored.
+
+        Raises:
+            ForbiddenException: If the caller lost administrator access or any
+                selected account is an administrator.
+        """
+        if not await reserve_writer(User.filter(id=admin_id, role=UserRole.ADMIN)):
+            raise ForbiddenException
+        accounts = User.filter(id__in=user_ids)
+        if await accounts.filter(role=UserRole.ADMIN).exists():
+            raise ForbiddenException(ErrorCode.ADMIN_DELETE_FORBIDDEN)
+        await accounts.delete()
 
     @classmethod
     async def create(cls, username: str, password: str, role: UserRole = UserRole.USER):

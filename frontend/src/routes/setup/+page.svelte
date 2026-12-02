@@ -7,6 +7,7 @@
   import { _, headTitle } from '$lib/i18n';
   import { icons } from '$lib/icons';
   import type { Resp } from '$lib/types';
+  import { isHTTPError } from 'ky';
   import { onMount } from 'svelte';
 
   // the loading state and form schema
@@ -18,24 +19,26 @@
   }));
 
   /**
-   * Create first admin user and redirect to login page.
+   * Create the first administrator or direct the user to an existing account.
    *
    * @param data - Form data.
+   * @returns A promise that settles after submission and any navigation.
    */
-  function createAdmin(data: FormData) {
+  async function createAdmin(data: FormData) {
     if (data.get('password') !== data.get('confirm_pwd')) {
       alert({ level: 'error', message: 'passwords_mismatch' });
       return;
     }
     loading.start();
-    api
-      .post('user/create_admin', { body: data })
-      .then(() => {
-        goto('/login');
-      })
-      .finally(() => {
-        loading.end();
-      });
+    try {
+      await api.post('user/create_admin', { body: data });
+    } catch (error) {
+      // the API client announces the server's localized message
+      if (!isHTTPError(error) || error.response.status !== 409 || error.message !== 'setup_already_completed') return;
+    } finally {
+      loading.end();
+    }
+    await goto('/login', { replaceState: true });
   }
 
   onMount(() => {
@@ -45,7 +48,8 @@
       .json<Resp<number>>()
       .then(({ data }) => {
         if (data > 0) {
-          goto('/login');
+          alert({ message: 'setup_already_completed' });
+          goto('/login', { replaceState: true });
         }
       });
   });

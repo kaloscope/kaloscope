@@ -27,6 +27,8 @@ class ErrorCode(StrEnum):
     LOGIN_FAILED = auto()
     LOGIN_EXPIRED = auto()
     USER_NOT_FOUND = auto()
+    SETUP_ALREADY_COMPLETED = auto()
+    ADMIN_DELETE_FORBIDDEN = auto()
     FLOW_NOT_FOUND = auto()
     FLOW_NOT_PUBLISHED = auto()
     FLOW_ALREADY_RUNNING = auto()

@@ -79,7 +79,7 @@ async def list_users(_, query: UserQuery) -> HTTPResponse:
 @user.post("/create_admin")
 @validate(form=UserCreate)
 async def create_admin(_, body: UserCreate) -> HTTPResponse:
-    """Create first admin user if no users exist.
+    """Create the first administrator on an empty instance.
 
     Args:
         _: Unused request.
@@ -88,9 +88,7 @@ async def create_admin(_, body: UserCreate) -> HTTPResponse:
     Returns:
         Empty response on success.
     """
-    count = await User.all().count()
-    if not count:
-        await UserService.create(body.username, body.password, UserRole.ADMIN)
+    await UserService.create_initial_admin(body.username, body.password)
     return empty()
 
 
@@ -114,18 +112,18 @@ async def create_user(_, body: UserCreate) -> HTTPResponse:
 @user.post("/delete")
 @authorize(role=UserRole.ADMIN)
 @validate(json=IDs)
-async def delete_users(_, body: IDs) -> HTTPResponse:
-    """Delete the selected accounts and revoke their browser sessions.
+async def delete_users(request: Request, body: IDs) -> HTTPResponse:
+    """Delete the selected ordinary accounts and revoke their sessions after commit.
 
     Args:
-        _: Unused request.
+        request: Request carrying the administrator session.
         body: Record IDs to act on.
 
     Returns:
         Empty response on success.
     """
     user_ids = {int(user_id) for user_id in body.ids}
-    await User.filter(id__in=user_ids).delete()
+    await UserService.delete_accounts(request.ctx.user.id, user_ids)
     remove(SessionHolder.get_sessions(), vfilter=lambda u: u.id in user_ids)
     return empty()
 
