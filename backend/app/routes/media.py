@@ -10,6 +10,7 @@ from sanic.exceptions import InvalidRangeType, RangeNotSatisfiable
 from sanic.log import logger
 from sanic.response import ResponseStream, file_stream
 from sanic_ext import validate
+from tortoise.expressions import Q
 
 from app.core.config import KaloscopeConfig
 from app.core.decorators import authorize
@@ -27,7 +28,7 @@ from app.core.transcode import (
     delete_tasks,
     ensure_transcode,
     list_tasks,
-    output_dir,
+    parse_output_key,
     probe_media,
     read_m3u8,
     stop_tasks,
@@ -578,11 +579,14 @@ async def get_item_stream(
     Raises:
         ForbiddenException: If no accessible media item has the path.
         KaloscopeException: If the file does not exist.
+        BadRequestException: If the stored digest cannot identify a transcode output.
         InvalidRangeType: If the requested byte range cannot be parsed.
         RangeNotSatisfiable: If the requested range is outside the file.
     """
     path = query.path
-    await MediaItemService.get_by_path(path, request.ctx.user)
+    item = await MediaItemService.get_by_path(
+        path, request.ctx.user, visible_only=query.transcode
+    )
     if not await async_os.path.exists(path):
         raise KaloscopeException(ErrorCode.FILE_NOT_EXISTS)
 
@@ -590,14 +594,12 @@ async def get_item_stream(
     if query.transcode:
         options = await query.options()
 
-        # resolve the media hash
-        media_hash = await MediaItemService.resolve_media_hash(path)
-
-        # start or wait for the transcoding process to produce the M3U8 output
-        media_hash, profile = await ensure_transcode(path, media_hash, options)
-
-        # redirect to the deterministic M3U8 path
-        return redirect(f"/_api/media/hls/{media_hash}/{profile}/index.m3u8")
+        digest = await MediaItemService.resolve_media_hash(item)
+        source = f"{item.id}-{digest}"
+        if parse_output_key(source)[0] is None:
+            raise BadRequestException(ErrorCode.INVALID_METADATA)
+        source, profile = await ensure_transcode(path, source, options)
+        return redirect(f"/_api/media/hls/{source}/{profile}/index.m3u8")
 
     # -------------------- Direct file streaming --------------------
     headers = {"Accept-Ranges": "bytes"}
@@ -651,25 +653,39 @@ async def get_item_stream(
     )
 
 
-@media.get("/hls/<hash>/<profile>/<filename:ext=m3u8|ts>")
+@media.get("/hls/<source>/<profile>/<filename:ext=m3u8|ts>")
+@authorize()
 async def serve_hls_file(
-    _, hash: str, profile: str, filename: str, ext: str
+    request: Request, source: str, profile: str, filename: str, ext: str
 ) -> HTTPResponse | ResponseStream:
-    """Serve any file from an HLS output directory (M3U8 playlist or TS segment).
+    """Serve a playlist or segment after checking its source item's current access.
 
     Args:
-        _: Unused request.
-        hash: Media source hash.
+        request: Authenticated request with current library permissions.
+        source: Item-scoped output directory name.
         profile: Transcode profile name.
         filename: Output file name without the extension.
         ext: Output file extension.
 
     Returns:
-        File response or streamed content.
+        The playlist or streamed segment from the authorized item.
+
+    Raises:
+        NotFoundException: If the source is unbound, hidden, missing, or outdated.
+        ForbiddenException: If the library is inaccessible or the path escapes its root.
+        KaloscopeException: If the requested output file is missing.
+        BadRequestException: If the playlist disappears before it can be read.
     """
-    file_path = (output_dir(hash, profile) / f"{filename}.{ext}").resolve()
-    transcoded = Path(KaloscopeConfig.get_workspace("transcoded")).resolve()
-    if not file_path.is_relative_to(transcoded):
+    item_id, digest = parse_output_key(source)
+    if item_id is None:
+        raise NotFoundException
+    item = await MediaItemService.get_accessible(item_id, request.ctx.user)
+    if item.hash is not None and item.hash != digest:
+        raise NotFoundException
+
+    source_dir = Path(KaloscopeConfig.get_workspace("transcoded")).resolve() / source
+    file_path = (source_dir / profile / f"{filename}.{ext}").resolve()
+    if not file_path.is_relative_to(source_dir):
         raise ForbiddenException(ErrorCode.PERMISSION_DENIED)
     if not file_path.is_file():
         raise KaloscopeException(ErrorCode.FILE_NOT_EXISTS)
@@ -684,7 +700,7 @@ async def serve_hls_file(
             content_type="application/vnd.apple.mpegurl",
             headers={
                 "Accept-Ranges": "none",
-                "Cache-Control": "no-cache",
+                "Cache-Control": "private, no-store",
             },
         )
 
@@ -762,9 +778,15 @@ async def list_transcodes(_, query: TranscodeTaskQuery) -> HTTPResponse:
     tasks = await list_tasks()
 
     # attach media item info to tasks if available
-    hashes = {task["hash"] for task in tasks if task.get("hash")}
-    if hashes:
-        items = await MediaItem.filter(hash__in=hashes).values(
+    if tasks:
+        item_ids = {
+            item_id for task in tasks if (item_id := task.get("item_id")) is not None
+        }
+        legacy_hashes = {task["hash"] for task in tasks if task.get("item_id") is None}
+        items = await MediaItem.filter(
+            Q(id__in=item_ids) | Q(hash__in=legacy_hashes)
+        ).values(
+            "id",
             "hash",
             "name",
             "title",
@@ -774,11 +796,16 @@ async def list_transcodes(_, query: TranscodeTaskQuery) -> HTTPResponse:
             parent_name="parent__name",
             parent_title="parent__title",
         )
-        hash_items = {}
+        by_id = {item["id"]: item for item in items}
+        by_hash = {}
         for item in items:
-            hash_items.setdefault(item["hash"], item)
+            by_hash.setdefault(item["hash"], item)
         for task in tasks:
-            if item := hash_items.get(task["hash"]):
+            item_id = task.pop("item_id", None)
+            item = (
+                by_id.get(item_id) if item_id is not None else by_hash.get(task["hash"])
+            )
+            if item:
                 title = item["title"] or item["name"]
                 if item["season"] is not None and item["episode"] is not None:
                     title = f"S{item['season']}E{item['episode']} - {title}"
