@@ -2,6 +2,7 @@
 
 import asyncio
 import inspect
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -16,7 +17,7 @@ from app.core.exceptions import BadRequestException, ErrorCode
 from app.core.media import organizer, shelver
 from app.core.media.common import ContentError
 from app.core.media.coordination import library_lock
-from app.core.transcode import output_dir
+from app.core.transcode import hls, output_dir
 from app.models.media import LibType, MediaEvent, MediaItem, MediaLib, MediaMetadata
 from app.models.user import PermType, User, UserPermission
 from app.routes import media as media_routes
@@ -264,10 +265,13 @@ def test_video_stream_range(tmp_path, range_header, expected):
 
 @pytest.fixture
 def hls_encoder(monkeypatch):
+    encoded = []
+
     async def encode(path, source, options):
         directory = output_dir(source, options.profile)
         playlist = directory / "index.m3u8"
         if not playlist.exists():
+            encoded.append(source)
             directory.mkdir(parents=True, exist_ok=True)
             (directory / "segment_000000.ts").write_bytes(Path(path).read_bytes())
             playlist.write_text(
@@ -276,6 +280,7 @@ def hls_encoder(monkeypatch):
         return source, options.profile
 
     monkeypatch.setattr(media_routes, "ensure_transcode", encode)
+    return encoded
 
 
 async def _hls_video(tmp_path, name, priority, digest):
@@ -349,32 +354,121 @@ def test_hls_permissions(tmp_path, hls_encoder, digest):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("change", ["tail", "coarse_timestamps", "append", "replace"])
+def test_hls_source_changes(tmp_path, hls_encoder, change, monkeypatch):
+    async def run():
+        async with memory_db(), _client(_user()) as client:
+            item = await _hls_video(tmp_path, "Movie", 1, None)
+            path = Path(item.path)
+            with path.open("wb") as video:
+                video.seek(media_routes.MediaItemService.HASH_READ_SIZE)
+                video.write(b"old")
+            await media_routes.MediaItemService.refresh_hash_and_size(item)
+            digest = item.hash
+            initial = path.stat()
+            if change == "coarse_timestamps":
+                state = hls.file_state(initial)
+                monkeypatch.setattr(hls, "file_state", lambda info: state)
+
+            playlist = await _playlist_url(client, item)
+            segment = playlist.join("segment_000000.ts")
+            assert (await client.get(segment)).content[-3:] == b"old"
+            assert await _playlist_url(client, item) == playlist
+            assert len(hls_encoder) == 1
+
+            if change == "append":
+                with path.open("ab") as video:
+                    video.write(b"new")
+            elif change == "replace":
+                replacement = path.with_suffix(".tmp")
+                with replacement.open("wb") as video:
+                    video.seek(initial.st_size - 3)
+                    video.write(b"new")
+                replacement.replace(path)
+            else:
+                with path.open("r+b") as video:
+                    video.seek(-3, os.SEEK_END)
+                    video.write(b"new")
+            os.utime(path, ns=(initial.st_atime_ns, initial.st_mtime_ns))
+
+            for resource in (playlist, segment):
+                assert (await client.get(resource)).status_code == 404
+            updated = await _playlist_url(client, item)
+            assert updated != playlist
+            data = (await client.get(updated.join("segment_000000.ts"))).content
+            assert len(data) == path.stat().st_size and data[-3:] == b"new"
+            await media_routes.MediaItemService.refresh_hash_and_size(item)
+            assert item.hash == digest
+            assert await _playlist_url(client, item) == updated
+            assert len(hls_encoder) == 2
+
+            path.unlink()
+            for resource in (updated, updated.join("segment_000000.ts")):
+                assert (await client.get(resource)).status_code == 404
+
+    asyncio.run(run())
+
+
+def test_hls_change_during_start(tmp_path, hls_encoder, monkeypatch):
+    encode = media_routes.ensure_transcode
+
+    async def replace_after_encode(path, source, options):
+        result = await encode(path, source, options)
+        Path(path).write_bytes(b"Changed during startup")
+        return result
+
+    async def run():
+        async with memory_db(), _client(_user()) as client:
+            item = await _hls_video(tmp_path, "Movie", 1, None)
+            monkeypatch.setattr(media_routes, "ensure_transcode", replace_after_encode)
+            response = await client.get(
+                "/_api/media/stream", params={"path": item.path, "transcode": "true"}
+            )
+            assert response.status_code == 409
+            assert response.json()["message"] == "content_changed"
+            monkeypatch.setattr(media_routes, "ensure_transcode", encode)
+            playlist = await _playlist_url(client, item)
+            segment = await client.get(playlist.join("segment_000000.ts"))
+            assert segment.content == b"Changed during startup"
+
+    asyncio.run(run())
+
+
 def test_hls_cache_ownership(tmp_path, hls_encoder):
     async def run():
-        digest = "b" * 32
         async with memory_db(), _client(_user()) as client:
-            first = await _hls_video(tmp_path, "First", 1, digest)
-            second = await _hls_video(tmp_path, "Second", 2, digest)
+            first = await _hls_video(tmp_path, "First", 1, None)
+            second = await _hls_video(tmp_path, "Second", 2, None)
+            for item in (first, second):
+                with Path(item.path).open("wb") as video:
+                    video.seek(media_routes.MediaItemService.HASH_READ_SIZE)
+                    video.write(item.name.encode())
+                await media_routes.MediaItemService.refresh_hash_and_size(item)
+            digest = first.hash
+            assert digest is not None and second.hash == digest
             first_url = await _playlist_url(client, first)
             second_url = await _playlist_url(client, second)
             assert first_url != second_url
             assert (
                 await client.get(first_url.join("segment_000000.ts"))
-            ).content == b"First"
+            ).content.endswith(b"First")
             assert (
                 await client.get(second_url.join("segment_000000.ts"))
-            ).content == b"Second"
+            ).content.endswith(b"Second")
 
             profile = first_url.path.split("/")[-2]
             legacy = output_dir(digest, profile)
-            legacy.mkdir(parents=True)
-            (legacy / "index.m3u8").write_text("#EXTM3U\n#EXT-X-ENDLIST\n")
-            (legacy / "segment_000000.ts").write_bytes(b"old")
-            for name in ("index.m3u8", "segment_000000.ts"):
-                response = await client.get(
-                    f"/_api/media/hls/{digest}/{profile}/{name}"
-                )
-                assert response.status_code == 404
+            previous_key = f"{first.id}-{digest}"
+            previous = output_dir(previous_key, profile)
+            for key, directory in ((digest, legacy), (previous_key, previous)):
+                directory.mkdir(parents=True)
+                (directory / "index.m3u8").write_text("#EXTM3U\n#EXT-X-ENDLIST\n")
+                (directory / "segment_000000.ts").write_bytes(b"old")
+                for name in ("index.m3u8", "segment_000000.ts"):
+                    response = await client.get(
+                        f"/_api/media/hls/{key}/{profile}/{name}"
+                    )
+                    assert response.status_code == 404
 
             tasks = (await client.get("/_api/media/transcode/list")).json()["data"]
             by_id = {task["id"]: task for task in tasks}
@@ -383,6 +477,15 @@ def test_hls_cache_ownership(tmp_path, hls_encoder):
                 assert by_id[f"{key}:{profile}"]["path"] == item.path
             assert {task["hash"] for task in tasks} == {digest}
             assert f"{digest}:{profile}" in by_id
+
+            previous_id = f"{previous_key}:{profile}"
+            assert by_id[previous_id]["path"] == first.path
+            deleted = await client.post(
+                "/_api/media/transcode/delete", json={"ids": [previous_id]}
+            )
+            assert deleted.json()["data"]["ids"] == [previous_id]
+            assert not previous.exists()
+            assert (await client.get(first_url)).status_code == 200
 
             first_dir = output_dir(first_url.path.split("/")[-3], profile)
             (first_dir / "link.ts").symlink_to(legacy / "segment_000000.ts")
@@ -398,7 +501,7 @@ def test_hls_cache_ownership(tmp_path, hls_encoder):
             async with _client(user) as viewer:
                 assert (
                     await viewer.get(first_url.join("segment_000000.ts"))
-                ).content == b"First"
+                ).content.endswith(b"First")
                 for resource in (second_url, second_url.join("segment_000000.ts")):
                     assert (await viewer.get(resource)).status_code == 403
 
