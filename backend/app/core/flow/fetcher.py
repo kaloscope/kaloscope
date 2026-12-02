@@ -1,17 +1,21 @@
 import asyncio
 import base64
+import hashlib
 import os
 import signal
 import subprocess
 import uuid
-from contextlib import suppress
+from contextlib import ExitStack, suppress
+from datetime import datetime
 from fnmatch import fnmatch
 from functools import cached_property
+from itertools import batched
 from multiprocessing.synchronize import Event, Lock
 from pathlib import Path
 from typing import Any
 
 import aiofiles
+from filelock import AsyncFileLock
 from git import Git, GitCommandError, GitError, InvalidGitRepositoryError
 from git.cmd import safer_popen
 from git.repo import Repo
@@ -19,13 +23,16 @@ from sanic import Sanic
 from sanic.log import Colors, logger
 from sanic.request.form import File
 from tortoise import timezone
+from tortoise.exceptions import BaseORMException
+from tortoise.transactions import in_transaction
 
 from app.core.config import KaloscopeConfig
 from app.core.constants import ENCODING
 from app.core.network import build_proxy_url
-from app.models.flow import FlowRepository, FlowTemplate
+from app.models.flow import FlowRepository, FlowTemplate, RepositoryTemplate
 from app.models.network import ProxyProtocol, URLRule
 from app.utils import json
+from app.utils.asyncio import finish_before_cancel, write_in_thread
 
 _GIT_SYNC_TIMEOUT = 30
 """The timeout for Git operations in seconds."""
@@ -80,16 +87,20 @@ class RepoFetcher:
             while True:
                 try:
                     repositories = await FlowRepository.all()
-                    for repo in repositories:
-                        await fetch_origin(repo)
-
-                    await asyncio.sleep(3600)
                 except Exception:
-                    logger.error(
-                        "Failed to synchronize the repositories!", exc_info=True
-                    )
-                    # wait for 10 minutes before retrying
+                    logger.error("Failed to list workflow repositories", exc_info=True)
                     await asyncio.sleep(600)
+                    continue
+                for repo in repositories:
+                    try:
+                        await fetch_origin(repo)
+                    except Exception as error:
+                        logger.error(
+                            "Failed to synchronize workflow repository %s (%s)",
+                            repo.repo_name,
+                            type(error).__name__,
+                        )
+                await asyncio.sleep(3600)
         except asyncio.CancelledError:
             pass
 
@@ -128,53 +139,70 @@ async def _proxy_environment(repo: FlowRepository) -> dict[str, str]:
     return {}
 
 
-async def fetch_origin(repo: FlowRepository):
-    """Fetch the latest changes from the remote repository.
+def repository_lock(repo_name: str) -> AsyncFileLock:
+    """Serialize checkout, publication and removal for the same repository.
+
+    Args:
+        repo_name: Repository name shared by scheduled and manual operations.
+
+    Returns:
+        A cross-worker lock outside the checkout.
+    """
+    key = hashlib.sha256(repo_name.encode(ENCODING)).hexdigest()
+    return AsyncFileLock(
+        Path(KaloscopeConfig.get_workspace("temp")) / f"flow_repo_{key}.lock",
+        fallback_to_soft=False,
+    )
+
+
+async def fetch_origin(repo: FlowRepository) -> None:
+    """Publish a repository catalog only after its checkout and scan succeed.
 
     Args:
         repo: Repository to synchronize.
     """
-    repo_dir = Path(KaloscopeConfig.get_workspace("repositories"))
-    repo_path = repo_dir / repo.repo_name
-    repo_path.mkdir(parents=True, exist_ok=True)
-    proxy_env = await _proxy_environment(repo)
-    operation = "pull"
+    operation = "prepare"
     try:
-        try:
-            # try to pull the latest changes from the remote repository
-            await asyncio.to_thread(_pull_origin, repo_path, proxy_env)
-            logger.info(
-                f"Pulled latest changes for repository:{Colors.GREEN} %s{Colors.END}",
-                repo_path,
+        async with repository_lock(repo.repo_name):
+            if not await FlowRepository.exists(id=repo.id, repo_name=repo.repo_name):
+                return
+            repo_dir = Path(KaloscopeConfig.get_workspace("repositories"))
+            repo_path = repo_dir / repo.repo_name
+            repo_path.mkdir(parents=True, exist_ok=True)
+            proxy_env = await _proxy_environment(repo)
+            operation = "pull"
+            try:
+                await write_in_thread(_pull_origin, repo_path, proxy_env)
+            except InvalidGitRepositoryError:
+                operation = "clone"
+                await write_in_thread(
+                    _clone_origin, repo.repo_url, repo_path, proxy_env
+                )
+            operation = "scan"
+            repo.updated_at = await finish_before_cancel(
+                scan_directory(repo_path, repo.repo_name)
             )
-        except InvalidGitRepositoryError:
-            # if the path is not a valid git repository, clone it
-            operation = "clone"
-            await asyncio.to_thread(_clone_origin, repo.repo_url, repo_path, proxy_env)
-            logger.info(
-                f"Cloned repository %s to: {Colors.GREEN}%s{Colors.END}",
-                repo.repo_name,
-                repo_path,
-            )
-    except (GitError, OSError, subprocess.TimeoutExpired) as error:
+            logger.info("Synchronized workflow repository %s", repo.repo_name)
+    except (
+        GitError,
+        OSError,
+        TemplateScanError,
+        BaseORMException,
+        subprocess.TimeoutExpired,
+    ) as error:
         detail = type(error).__name__
         if isinstance(error, GitCommandError) and isinstance(error.status, int):
             detail = f"{detail}, exit code {error.status}"
         elif isinstance(error, subprocess.TimeoutExpired):
             detail = f"timeout after {error.timeout} seconds"
+        elif isinstance(error, TemplateScanError):
+            detail = str(error)
         logger.error(
             f"Failed to %s workflow repository {Colors.RED}%s{Colors.END} (%s)",
             operation,
             repo.repo_name,
             detail,
         )
-
-    # scan the directory for changes
-    await scan_directory(repo_path, repo.repo_name)
-
-    # update the last synchronized time
-    repo.updated_at = timezone.now()
-    await repo.save()
 
 
 def _run_git(
@@ -253,59 +281,122 @@ def _clone_origin(repo_url: str, repo_path: Path, proxy_env: dict[str, str]) -> 
     _run_git(["clone", "--", repo_url, str(repo_path)], proxy_env)
 
 
-async def scan_directory(path: Path, repo: str):
-    """Scan the directory for flow graph templates and update the database.
+class TemplateScanError(ValueError):
+    """Identify a failed catalog scan without including file contents."""
+
+
+def _read_templates(
+    path: Path, active_paths: set[str]
+) -> dict[str, RepositoryTemplate]:
+    """Read and validate the root and first directory level of a checkout.
 
     Args:
-        path: Path to the repository.
-        repo: Name of the repository.
+        path: Repository checkout.
+        active_paths: Published paths that must still be valid templates when present.
+
+    Returns:
+        Templates keyed by their checkout-relative paths.
+
+    Raises:
+        TemplateScanError: If a directory or candidate cannot be read or validated.
     """
-    # update the newest flag for all templates in the repository
-    await FlowTemplate.filter(repo_id=repo).update(newest=False)
+    root = path.resolve()
+    entry = root
+    templates = {}
+    try:
+        files = []
+        for entry in root.iterdir():
+            if entry.name == ".git":
+                continue
+            if entry.is_dir():
+                if not entry.resolve(strict=True).is_relative_to(root):
+                    raise ValueError("Directory outside checkout")
+                files.extend(
+                    f for f in entry.iterdir() if f.suffix == ".json" and not f.is_dir()
+                )
+            elif entry.suffix == ".json":
+                files.append(entry)
+        for entry in files:
+            relative = str(entry.relative_to(root))
+            if not entry.resolve(strict=True).is_relative_to(root):
+                raise ValueError("File outside checkout")
+            data = json.loads_jsonc(entry.read_text(encoding=ENCODING))
+            if relative not in active_paths and not (
+                isinstance(data, dict)
+                and ("definition" in data or {"category", "revision"} <= data.keys())
+            ):
+                continue
+            templates[relative] = RepositoryTemplate.model_validate(data)
+    except (OSError, ValueError, RuntimeError) as error:
+        raise TemplateScanError(
+            f"{entry.relative_to(root)} ({type(error).__name__})"
+        ) from error
+    return templates
 
-    # find all JSON files in the repository
-    existing_ids = []
-    for file in [*path.glob("*.json"), *path.glob("*/*.json")]:
-        # read and parse the JSON file
-        async with aiofiles.open(file, "rb") as f:
-            data = json.try_loads((await f.read()).decode(ENCODING), with_comments=True)
 
-        # validate the template
-        if not isinstance(data, dict):
-            continue
-        name = data.get("name")
-        category = data.get("category")
-        revision = data.get("revision")
-        definition = data.get("definition")
-        if not name or not category or not revision or not definition:
-            continue
+async def scan_directory(path: Path, repo: str) -> datetime:
+    """Publish a complete template catalog and its synchronization time together.
 
-        tmpl_path = str(file.relative_to(path))
-        tmpl = await FlowTemplate.get_or_none(
-            repo_id=repo, path=tmpl_path, revision=revision
+    Args:
+        path: Repository checkout held stable by the caller.
+        repo: Registered repository name.
+
+    Returns:
+        The committed synchronization time.
+
+    Raises:
+        TemplateScanError: If the checkout is invalid or the repository was removed.
+        OSError: If a template icon cannot be saved.
+        BaseORMException: If the catalog cannot be published.
+    """
+    existing = {
+        (row.path, row.revision): row
+        for row in await FlowTemplate.filter(repo_id=repo).only(
+            "id", "path", "revision", "icon", "newest"
         )
-        if not tmpl:
-            # create a new template
-            await FlowTemplate.create(
-                repo_id=repo,
-                path=tmpl_path,
-                name=name,
-                icon=await save_icon(data.get("icon")),
-                description=data.get("description"),
-                category=category,
-                revision=revision,
-                definition=definition,
-                newest=True,
-            )
-        else:
-            # collect the IDs of existing templates
-            if tmpl.icon:
-                await save_icon(data.get("icon"), tmpl.icon)
-            existing_ids.append(tmpl.id)
-
-    if existing_ids:
-        # update the newest flag for existing templates
-        await FlowTemplate.filter(id__in=existing_ids).update(newest=True)
+    }
+    active_paths = {row.path for row in existing.values() if row.newest}
+    candidates = await asyncio.to_thread(_read_templates, path, active_paths)
+    keep = set()
+    restore = []
+    new = []
+    with ExitStack() as cleanup:
+        for relative, template in candidates.items():
+            previous = existing.get((relative, template.revision))
+            icon = previous.icon if previous else None
+            if template.icon and (not previous or icon):
+                icon = icon or f"icons/{uuid.uuid4().hex}.webp"
+                target = Path(KaloscopeConfig.get_workspace("images")) / icon
+                if not target.exists():
+                    cleanup.callback(target.unlink, missing_ok=True)
+                    await save_icon(template.icon, icon)
+            if previous:
+                keep.add(previous.id)
+                if not previous.newest:
+                    restore.append(previous.id)
+            else:
+                new.append(
+                    FlowTemplate(
+                        repo_id=repo,
+                        path=relative,
+                        icon=icon,
+                        **template.model_dump(exclude={"icon"}),
+                    )
+                )
+        retire = [
+            row.id for row in existing.values() if row.newest and row.id not in keep
+        ]
+        async with in_transaction():
+            stamp = timezone.now()
+            if not await FlowRepository.filter(repo_name=repo).update(updated_at=stamp):
+                raise TemplateScanError("Repository no longer exists")
+            for newest, ids in ((False, retire), (True, restore)):
+                for batch in batched(ids, 500, strict=False):
+                    await FlowTemplate.filter(id__in=batch).update(newest=newest)
+            if new:
+                await FlowTemplate.bulk_create(new, batch_size=80)
+        cleanup.pop_all()
+    return stamp
 
 
 async def save_icon(icon: Any, path: str | None = None) -> str | None:
