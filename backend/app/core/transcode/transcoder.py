@@ -675,7 +675,7 @@ async def ensure_transcode(
 
     Args:
         media_path: Source media file path.
-        media_hash: Media file hash used as part of the output path.
+        media_hash: Item-scoped cache key identifying the source and its media digest.
         options: Transcode parameters (encoder, quality, resolution).
 
     Returns:

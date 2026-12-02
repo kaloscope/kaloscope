@@ -128,11 +128,24 @@ def parse_profile(profile: str) -> ProfileTags:
     }
 
 
+def parse_output_key(key: str) -> tuple[int | None, str]:
+    """Read the owning media item and digest from an HLS output directory name.
+
+    Args:
+        key: Item-scoped cache key or a legacy directory name.
+
+    Returns:
+        The item ID and media digest, or `None` and the key for unbound outputs.
+    """
+    match = re.fullmatch(r"([1-9][0-9]{0,9})-([0-9a-f]{32})", key)
+    return (int(match[1]), match[2]) if match else (None, key)
+
+
 def output_dir(media_hash: str, profile: str) -> Path:
     """Get deterministic output directory for the transcoded HLS files.
 
     Args:
-        media_hash: Media file hash.
+        media_hash: Item-scoped output key or legacy media digest.
         profile: Transcode profile identifier.
 
     Returns:
@@ -234,11 +247,13 @@ def scan_outputs(
     from app.core.transcode.tasks import TaskState
 
     tasks: list[TaskSnapshot] = []
-    for hash_dir in sorted(path for path in root.iterdir() if path.is_dir()):
-        media_hash = hash_dir.name
-        for profile_dir in sorted(path for path in hash_dir.iterdir() if path.is_dir()):
+    for source_dir in sorted(path for path in root.iterdir() if path.is_dir()):
+        item_id, digest = parse_output_key(source_dir.name)
+        for profile_dir in sorted(
+            path for path in source_dir.iterdir() if path.is_dir()
+        ):
             profile = profile_dir.name
-            task_id = f"{media_hash}:{profile}"
+            task_id = f"{source_dir.name}:{profile}"
             if exclude_ids is not None and task_id in exclude_ids:
                 continue
             stats = output_stats(profile_dir)
@@ -251,7 +266,8 @@ def scan_outputs(
                     "id": task_id,
                     "name": task_id,
                     "path": None,
-                    "hash": media_hash,
+                    "hash": digest,
+                    "item_id": item_id,
                     "state": state,
                     "progress": 100 if stats.finished else stats.progress,
                     "duration": stats.duration if stats.finished else None,

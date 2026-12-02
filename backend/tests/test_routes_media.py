@@ -2,6 +2,7 @@
 
 import asyncio
 import inspect
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock
@@ -10,10 +11,12 @@ import pytest
 from lxml import etree
 
 from app.core.config import KaloscopeConfig
+from app.core.constants import SESSION_ID
 from app.core.exceptions import BadRequestException, ErrorCode
 from app.core.media import organizer, shelver
 from app.core.media.common import ContentError
 from app.core.media.coordination import library_lock
+from app.core.transcode import output_dir
 from app.models.media import LibType, MediaEvent, MediaItem, MediaLib, MediaMetadata
 from app.models.user import PermType, User, UserPermission
 from app.routes import media as media_routes
@@ -255,6 +258,156 @@ def test_video_stream_range(tmp_path, range_header, expected):
             assert int(response.headers["Content-Length"]) == stop - start
             assert response.headers["Accept-Ranges"] == "bytes"
             assert response.headers["Content-Type"] == "video/mp4"
+
+    asyncio.run(run())
+
+
+@pytest.fixture
+def hls_encoder(monkeypatch):
+    async def encode(path, source, options):
+        directory = output_dir(source, options.profile)
+        playlist = directory / "index.m3u8"
+        if not playlist.exists():
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / "segment_000000.ts").write_bytes(Path(path).read_bytes())
+            playlist.write_text(
+                "#EXTM3U\n#EXTINF:6,\nsegment_000000.ts\n#EXT-X-ENDLIST\n"
+            )
+        return source, options.profile
+
+    monkeypatch.setattr(media_routes, "ensure_transcode", encode)
+
+
+async def _hls_video(tmp_path, name, priority, digest):
+    directory = tmp_path / name
+    directory.mkdir()
+    lib = await MediaLib.create(
+        name=name, dir=str(directory), lib_type=LibType.MOVIE, priority=priority
+    )
+    path = directory / "video.mp4"
+    path.write_bytes(name.encode())
+    return await MediaItem.create(
+        lib=lib, path=str(path), dir=lib.dir, name=name, hash=digest
+    )
+
+
+async def _playlist_url(client, item):
+    response = await client.get(
+        "/_api/media/stream", params={"path": item.path, "transcode": "true"}
+    )
+    assert response.is_redirect, response.text
+    return response.url.join(response.headers["location"])
+
+
+@pytest.mark.parametrize("digest", [None, "a" * 32])
+def test_hls_permissions(tmp_path, hls_encoder, digest):
+    async def run():
+        async with memory_db():
+            item = await _hls_video(tmp_path, "Movie", 1, digest)
+            user = _user([])
+            await User.create(
+                id=user.id, username=user.username, password="unused", role=user.role
+            )
+            grant = await UserPermission.create(
+                user_id=user.id, rel_type=PermType.MEDIA_LIB, rel_id=item.lib_id
+            )
+            async with _client(user) as client:
+                playlist = await _playlist_url(client, item)
+
+            async with _client(user) as client:
+                client.headers.pop("Authorization")
+                client.cookies.set(SESSION_ID, "test-token")
+                response = await client.get(playlist)
+                assert response.status_code == 200, response.text
+                assert "no-store" in response.headers["Cache-Control"]
+                segment = playlist.join(
+                    next(
+                        line
+                        for line in response.text.splitlines()
+                        if line.endswith(".ts")
+                    )
+                )
+                assert (await client.get(segment)).content == b"Movie"
+
+                await grant.delete()
+                for resource in (playlist, segment):
+                    assert (await client.get(resource)).status_code == 403
+                client.cookies.clear()
+                for resource in (playlist, segment):
+                    assert (await client.get(resource)).status_code == 401
+
+            async with _client(_user()) as client:
+                assert (await client.get(playlist)).status_code == 200
+                assert (await client.get(segment)).content == b"Movie"
+                await MediaItem.filter(id=item.id).update(hash="c" * 32)
+                assert (await client.get(segment)).status_code == 404
+                await MediaItem.filter(id=item.id).update(hash=digest)
+                await item.delete()
+                for resource in (playlist, segment):
+                    assert (await client.get(resource)).status_code == 404
+
+    asyncio.run(run())
+
+
+def test_hls_cache_ownership(tmp_path, hls_encoder):
+    async def run():
+        digest = "b" * 32
+        async with memory_db(), _client(_user()) as client:
+            first = await _hls_video(tmp_path, "First", 1, digest)
+            second = await _hls_video(tmp_path, "Second", 2, digest)
+            first_url = await _playlist_url(client, first)
+            second_url = await _playlist_url(client, second)
+            assert first_url != second_url
+            assert (
+                await client.get(first_url.join("segment_000000.ts"))
+            ).content == b"First"
+            assert (
+                await client.get(second_url.join("segment_000000.ts"))
+            ).content == b"Second"
+
+            profile = first_url.path.split("/")[-2]
+            legacy = output_dir(digest, profile)
+            legacy.mkdir(parents=True)
+            (legacy / "index.m3u8").write_text("#EXTM3U\n#EXT-X-ENDLIST\n")
+            (legacy / "segment_000000.ts").write_bytes(b"old")
+            for name in ("index.m3u8", "segment_000000.ts"):
+                response = await client.get(
+                    f"/_api/media/hls/{digest}/{profile}/{name}"
+                )
+                assert response.status_code == 404
+
+            tasks = (await client.get("/_api/media/transcode/list")).json()["data"]
+            by_id = {task["id"]: task for task in tasks}
+            for url, item in ((first_url, first), (second_url, second)):
+                key = url.path.split("/")[-3]
+                assert by_id[f"{key}:{profile}"]["path"] == item.path
+            assert {task["hash"] for task in tasks} == {digest}
+            assert f"{digest}:{profile}" in by_id
+
+            first_dir = output_dir(first_url.path.split("/")[-3], profile)
+            (first_dir / "link.ts").symlink_to(legacy / "segment_000000.ts")
+            assert (await client.get(first_url.join("link.ts"))).status_code == 403
+
+            user = _user([])
+            await User.create(
+                id=user.id, username=user.username, password="unused", role=user.role
+            )
+            await UserPermission.create(
+                user_id=user.id, rel_type=PermType.MEDIA_LIB, rel_id=first.lib_id
+            )
+            async with _client(user) as viewer:
+                assert (
+                    await viewer.get(first_url.join("segment_000000.ts"))
+                ).content == b"First"
+                for resource in (second_url, second_url.join("segment_000000.ts")):
+                    assert (await viewer.get(resource)).status_code == 403
+
+            await MediaItem.filter(id=first.id).update(visible=False)
+            assert (await client.get(first_url)).status_code == 404
+            response = await client.get(
+                "/_api/media/stream", params={"path": first.path, "transcode": "true"}
+            )
+            assert response.status_code == 403
 
     asyncio.run(run())
 

@@ -17,6 +17,7 @@ from app.core.transcode.hls import (
     estimate_progress,
     is_complete,
     output_stats,
+    parse_output_key,
     remove_endlist,
     scan_outputs,
 )
@@ -46,6 +47,7 @@ class RuntimeTask(TypedDict):
     name: str
     path: str
     hash: str
+    item_id: NotRequired[int | None]
     state: TaskState
     duration: float | None
     pid: int | None
@@ -71,6 +73,7 @@ class TaskSnapshot(TypedDict):
     name: str
     title: NotRequired[str]
     subtitle: NotRequired[str]
+    item_id: NotRequired[int | None]
     path: str | None
     hash: str
     state: TaskState
@@ -165,7 +168,7 @@ async def _process_start_id(pid: int) -> str | None:
 
 async def register_task(
     media_path: str,
-    media_hash: str,
+    source_key: str,
     options: TranscodeOptions,
     out_dir: Path,
     proc: asyncio.subprocess.Process,
@@ -175,7 +178,7 @@ async def register_task(
 
     Args:
         media_path: Source media file path.
-        media_hash: Source media hash.
+        source_key: Output directory key identifying the item and its digest.
         options: Transcode parameters used by the process.
         out_dir: The HLS output directory.
         proc: Running ffmpeg subprocess.
@@ -184,13 +187,15 @@ async def register_task(
     Returns:
         Registered task ID.
     """
-    task_id = f"{media_hash}:{options.profile}"
+    task_id = f"{source_key}:{options.profile}"
+    item_id, digest = parse_output_key(source_key)
     process_start_id = await _process_start_id(proc.pid)
     task: RuntimeTask = {
         "id": task_id,
         "name": Path(media_path).name,
         "path": media_path,
-        "hash": media_hash,
+        "hash": digest,
+        "item_id": item_id,
         "state": TaskState.RUNNING,
         "duration": duration,
         "pid": proc.pid,
@@ -323,6 +328,7 @@ def _task_snapshot(task: RuntimeTask) -> TaskSnapshot:
         "name": task["name"],
         "path": task["path"],
         "hash": task["hash"],
+        "item_id": task.get("item_id"),
         "state": state,
         "duration": task["duration"] or stats.duration or None,
         "pid": task["pid"],

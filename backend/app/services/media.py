@@ -2293,6 +2293,18 @@ class MediaItemService(BaseService[MediaItem], model=MediaItem):
 
     HASH_READ_SIZE = 16 * 1024 * 1024  # 16MB
 
+    @staticmethod
+    def visible_filter() -> Q:
+        """Match visible items whose parent, if present, is visible in the same library.
+
+        Returns:
+            The visibility filter shared by library browsing and HLS playback.
+        """
+        return Q(visible=True) & (
+            Q(parent_id__isnull=True)
+            | Q(parent__visible=True, lib_id=F("parent__lib_id"))
+        )
+
     @classmethod
     async def list_items(cls, query: MediaQuery, user: UserInfo) -> dict[str, Any]:
         """Search visible media within the account's library permissions.
@@ -2307,9 +2319,7 @@ class MediaItemService(BaseService[MediaItem], model=MediaItem):
             A page of top-level items, or matching paths when supplied.
         """
         queries = [
-            Q(visible=True),
-            Q(parent_id__isnull=True)
-            | Q(parent__visible=True, lib_id=F("parent__lib_id")),
+            cls.visible_filter(),
             Q(path=query.path) if query.path else Q(parent_id__isnull=True),
         ]
         if (allowed := accessible_library_ids(user)) is not None:
@@ -3944,12 +3954,15 @@ class MediaItemService(BaseService[MediaItem], model=MediaItem):
         return Q() if allowed is None else Q(lib_id__in=allowed)
 
     @classmethod
-    async def get_by_path(cls, path: str, user: UserInfo) -> MediaItem:
+    async def get_by_path(
+        cls, path: str, user: UserInfo, *, visible_only: bool = False
+    ) -> MediaItem:
         """Get a media item by its stored path after checking library access.
 
         Args:
             path: Media item path supplied by the client.
             user: Authenticated user with permissions loaded by `authorize`.
+            visible_only: Require the item and its parent to be visible for playback.
 
         Returns:
             The first item with the path in a library the user can access.
@@ -3958,7 +3971,10 @@ class MediaItemService(BaseService[MediaItem], model=MediaItem):
             ForbiddenException: If no accessible item has the path, so that the
                 response does not reveal items in other libraries.
         """
-        item = await MediaItem.filter(cls.path_filter(user), path=path).first()
+        matches = MediaItem.filter(cls.path_filter(user), path=path)
+        if visible_only:
+            matches = matches.filter(cls.visible_filter())
+        item = await matches.first()
         if item is None:
             raise ForbiddenException(ErrorCode.PERMISSION_DENIED)
         return item
@@ -4759,26 +4775,21 @@ class MediaItemService(BaseService[MediaItem], model=MediaItem):
         return changed
 
     @classmethod
-    async def resolve_media_hash(cls, item_path: str) -> str:
-        """Look up the media file's hash from the database.
+    async def resolve_media_hash(cls, item: MediaItem) -> str:
+        """Read the selected item's digest or calculate it while indexing is pending.
 
         Args:
-            item_path: File path of the media item.
+            item: Media item selected for playback.
 
         Returns:
-            Media hash if found, otherwise calculate and return the hash.
-        """
-        try:
-            media = await MediaItem.filter(path=item_path).first()
-            if media and media.hash:
-                return media.hash
-        except Exception:
-            logger.debug(
-                "Failed to look up media hash for '%s'", item_path, exc_info=True
-            )
+            The stored or freshly computed media digest.
 
-        # fallback to calculating the hash if not found in the database
-        path = Path(item_path)
+        Raises:
+            KaloscopeException: If the source file is unavailable.
+        """
+        if item.hash:
+            return item.hash
+        path = Path(item.path)
         if not path.is_file():
             raise KaloscopeException(ErrorCode.FILE_NOT_EXISTS)
         md5 = hashlib.md5()
