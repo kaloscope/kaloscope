@@ -1,3 +1,4 @@
+import base64
 from datetime import UTC, datetime
 from enum import StrEnum, auto
 from typing import Annotated, Any, Literal, Self
@@ -10,6 +11,7 @@ from pydantic import (
     ConfigDict,
     Field,
     FutureDatetime,
+    NegativeInt,
     PositiveInt,
     field_validator,
     model_validator,
@@ -444,6 +446,40 @@ class FlowFootprint(TortoiseModel):
 # -------------------- Pydantic Models --------------------
 class RepositoryAdd(BaseModel):
     repo: str = Field(min_length=1, max_length=255)
+
+
+class RepositoryTemplate(BaseModel):
+    """Describe the versioned template fields read from a workflow repository."""
+
+    name: str = Field(min_length=1, max_length=64)
+    category: GraphCategory
+    revision: PositiveInt | NegativeInt
+    definition: dict[str, Any] = Field(min_length=1)
+    description: str | None = Field(default=None, max_length=255)
+    icon: bytes | None = None
+
+    @field_validator("icon", mode="before")
+    @classmethod
+    def decode_icon(cls, value: Any) -> bytes | None:
+        """Decode the optional embedded icon before publishing a template.
+
+        Args:
+            value: Image data URL from the template, or `None` for no icon.
+
+        Returns:
+            Decoded icon bytes, or `None`.
+
+        Raises:
+            ValueError: If the icon has no valid base64 payload.
+        """
+        if value is None:
+            return None
+        if not isinstance(value, str) or "," not in value:
+            raise ValueError("Expected an encoded icon")
+        payload = "".join(value.partition(",")[2].split())
+        if not payload:
+            raise ValueError("Empty icon")
+        return base64.b64decode(payload, validate=True)
 
 
 class TmplQuery(Pageable):

@@ -39,7 +39,7 @@ from app.core.exceptions import (
 from app.core.flow.context import AUTH_KEY, MANUAL_KEY, START_KEY
 from app.core.flow.diff import changed_paths
 from app.core.flow.engine import EventWrapper, job_expired, job_trigger
-from app.core.flow.fetcher import fetch_origin, save_icon
+from app.core.flow.fetcher import fetch_origin, repository_lock, save_icon
 from app.core.flow.nodes.base import Node, NodeGroup, NodeSchema, start_config
 from app.core.flow.nodes.start.auth import AuthStartNode
 from app.core.flow.nodes.start.board import BoardStartNode
@@ -112,13 +112,16 @@ class FlowRepositoryService(BaseService[FlowRepository], model=FlowRepository):
 
     @classmethod
     async def add(cls, add: RepositoryAdd) -> FlowRepository:
-        """Add a flow repository.
+        """Register a workflow repository and attempt to synchronize its catalog.
 
         Args:
             add: Repository to add.
 
         Returns:
-            Added flow repository.
+            Registered repository with its last successful synchronization time.
+
+        Raises:
+            NotFoundException: If GitHub reports that the repository does not exist.
         """
 
         # extract the repository name
@@ -127,7 +130,8 @@ class FlowRepositoryService(BaseService[FlowRepository], model=FlowRepository):
             repo_name = repo_name[len(cls.GITHUB_PREFIX) :]
         if repo_name.endswith(cls.GIT_SUFFIX):
             repo_name = repo_name[: -len(cls.GIT_SUFFIX)]
-        repo = FlowRepository(repo_name=repo_name)
+        canonical_name = repo_name
+        metadata = {}
 
         # call the GitHub API to get the repository information
         # https://docs.github.com/en/rest?apiVersion=2022-11-28
@@ -143,32 +147,37 @@ class FlowRepositoryService(BaseService[FlowRepository], model=FlowRepository):
                 raise NotFoundException
             if response.status_code == 200:
                 data = response.json()
-                repo.repo_name = data.get("full_name", repo_name)
-                repo.repo_url = data.get("clone_url")
-                repo.repo_description = data.get("description")
+                canonical_name = data.get("full_name") or repo_name
+                if clone_url := data.get("clone_url"):
+                    metadata["repo_url"] = clone_url
+                metadata["repo_description"] = data.get("description")
                 if owner := data.get("owner"):
-                    repo.owner_name = owner.get("login")
-                    repo.owner_url = owner.get("html_url")
-                    repo.owner_avatar = owner.get("avatar_url")
+                    metadata.update(
+                        owner_name=owner.get("login"),
+                        owner_url=owner.get("html_url"),
+                        owner_avatar=owner.get("avatar_url"),
+                    )
         except httpx.RequestError:
             logger.error("An error occurred while requesting %s.", url, exc_info=True)
 
-        # check if the repository already exists
-        if _repo := await FlowRepository.get_or_none(repo_name=repo_name):
-            if not repo.repo_url:
-                # if the API request failed, return the existing repository
-                await fetch_origin(_repo)
-                return _repo
-            repo.id = _repo.id
-
-        # make sure the repository URL is set
-        if not repo.repo_url:
-            repo.repo_url = f"{cls.GITHUB_PREFIX}{repo_name}{cls.GIT_SUFFIX}"
-
-        # save and synchronize the repository
-        await repo.save(force_update=repo.id is not None)
+        async with in_transaction():
+            # reserve the writer before looking up a concurrently added repository
+            await FlowRepository.filter(id=0).update(updated_at=F("updated_at"))
+            repo = await FlowRepository.filter(
+                Q(repo_name__iexact=repo_name) | Q(repo_name__iexact=canonical_name)
+            ).first()
+            if repo is None:
+                fallback = f"{cls.GITHUB_PREFIX}{canonical_name}{cls.GIT_SUFFIX}"
+                repo = await FlowRepository.create(
+                    repo_name=canonical_name, **({"repo_url": fallback} | metadata)
+                )
+                # registration precedes the first successful sync
+                await FlowRepository.filter(id=repo.id).update(updated_at=None)
+            elif metadata:
+                repo.update_from_dict(metadata)
+                await repo.save(update_fields=metadata)
         await fetch_origin(repo)
-        return repo
+        return await FlowRepository.get(id=repo.id)
 
     @classmethod
     async def delete(cls, id: int):
@@ -178,12 +187,12 @@ class FlowRepositoryService(BaseService[FlowRepository], model=FlowRepository):
             id: Flow repository ID.
         """
         repo = await FlowRepository.get(id=id)
-        await repo.delete()
-        # delete the repository directory according to filesystem trash mode
-        repo_dir = Path(KaloscopeConfig.get_workspace("repositories"))
-        repo_path = repo_dir / repo.repo_name
-        if repo_path.exists() and repo_path.is_dir():
-            delete_path(repo_path)
+        async with repository_lock(repo.repo_name):
+            if await FlowRepository.filter(id=id).delete():
+                repo_dir = Path(KaloscopeConfig.get_workspace("repositories"))
+                repo_path = repo_dir / repo.repo_name
+                if repo_path.is_dir():
+                    delete_path(repo_path)
 
 
 class FlowTemplateService(BaseService[FlowTemplate], model=FlowTemplate):

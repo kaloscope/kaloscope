@@ -1,8 +1,9 @@
 """Asynchronous execution utilities."""
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from contextlib import suppress
+from typing import Any
 
 
 async def write_in_thread[**P, R](
@@ -25,11 +26,27 @@ async def write_in_thread[**P, R](
         asyncio.CancelledError: After the worker stops, even if it fails.
         Exception: If the operation fails before cancellation.
     """
-    task = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
+    return await finish_before_cancel(asyncio.to_thread(function, *args, **kwargs))
+
+
+async def finish_before_cancel[R](operation: Coroutine[Any, Any, R]) -> R:
+    """Finish an operation before releasing its caller's resources on cancellation.
+
+    Args:
+        operation: Coroutine to run to completion.
+
+    Returns:
+        The operation's result.
+
+    Raises:
+        asyncio.CancelledError: After completion if the caller was cancelled.
+        Exception: If the operation fails before cancellation.
+    """
+    task = asyncio.create_task(operation)
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:
-        # wait for the worker before releasing resources it may still use
+        # wait for the operation before releasing resources it may still use
         while not task.done():
             with suppress(asyncio.CancelledError, Exception):
                 await asyncio.shield(task)
