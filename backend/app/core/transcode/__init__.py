@@ -8,6 +8,7 @@ from app.core.transcode.hls import (
     parse_profile,
     read_m3u8,
     scan_outputs,
+    source_version,
 )
 from app.core.transcode.options import (
     EncoderConfig,
@@ -55,5 +56,6 @@ __all__ = [
     "read_m3u8",
     "register_task",
     "scan_outputs",
+    "source_version",
     "stop_tasks",
 ]

@@ -1,3 +1,4 @@
+import asyncio
 import re
 from mimetypes import guess_file_type
 from pathlib import Path
@@ -31,6 +32,7 @@ from app.core.transcode import (
     parse_output_key,
     probe_media,
     read_m3u8,
+    source_version,
     stop_tasks,
 )
 from app.models.base import IDs, Pageable
@@ -578,7 +580,7 @@ async def get_item_stream(
 
     Raises:
         ForbiddenException: If no accessible media item has the path.
-        KaloscopeException: If the file does not exist.
+        KaloscopeException: If the file is missing or changes during transcode startup.
         BadRequestException: If the stored digest cannot identify a transcode output.
         InvalidRangeType: If the requested byte range cannot be parsed.
         RangeNotSatisfiable: If the requested range is outside the file.
@@ -587,21 +589,24 @@ async def get_item_stream(
     item = await MediaItemService.get_by_path(
         path, request.ctx.user, visible_only=query.transcode
     )
-    if not await async_os.path.exists(path):
-        raise KaloscopeException(ErrorCode.FILE_NOT_EXISTS)
-
     # -------------------- Transcoding with ffmpeg and HLS --------------------
     if query.transcode:
+        version = await asyncio.to_thread(source_version, path)
+        if version is None:
+            raise KaloscopeException(ErrorCode.FILE_NOT_EXISTS)
         options = await query.options()
-
         digest = await MediaItemService.resolve_media_hash(item)
-        source = f"{item.id}-{digest}"
-        if parse_output_key(source)[0] is None:
+        source = f"{item.id}-{digest}-{version}"
+        if parse_output_key(source)[2] is None:
             raise BadRequestException(ErrorCode.INVALID_METADATA)
         source, profile = await ensure_transcode(path, source, options)
+        if await asyncio.to_thread(source_version, path) != version:
+            raise content_error(ContentError("content_changed"))
         return redirect(f"/_api/media/hls/{source}/{profile}/index.m3u8")
 
     # -------------------- Direct file streaming --------------------
+    if not await async_os.path.exists(path):
+        raise KaloscopeException(ErrorCode.FILE_NOT_EXISTS)
     headers = {"Accept-Ranges": "bytes"}
     range_header = request.headers.get("Range")
     if not range_header:
@@ -662,7 +667,7 @@ async def serve_hls_file(
 
     Args:
         request: Authenticated request with current library permissions.
-        source: Item-scoped output directory name.
+        source: Versioned output directory name for this item.
         profile: Transcode profile name.
         filename: Output file name without the extension.
         ext: Output file extension.
@@ -676,11 +681,13 @@ async def serve_hls_file(
         KaloscopeException: If the requested output file is missing.
         BadRequestException: If the playlist disappears before it can be read.
     """
-    item_id, digest = parse_output_key(source)
-    if item_id is None:
+    item_id, digest, version = parse_output_key(source)
+    if item_id is None or version is None:
         raise NotFoundException
     item = await MediaItemService.get_accessible(item_id, request.ctx.user)
     if item.hash is not None and item.hash != digest:
+        raise NotFoundException
+    if await asyncio.to_thread(source_version, item.path) != version:
         raise NotFoundException
 
     source_dir = Path(KaloscopeConfig.get_workspace("transcoded")).resolve() / source

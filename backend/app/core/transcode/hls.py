@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
+import os
 import re
 import shutil
+import stat
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -23,12 +26,15 @@ from app.core.transcode.options import (
     QualityLevel,
     ResolutionLimit,
 )
+from app.utils.disk import file_state
+from app.utils.json import dumps
 
 if TYPE_CHECKING:
     from app.core.transcode.tasks import TaskSnapshot
 
 _SEGMENT_WAIT_TIMEOUT = 30.0
 _SEGMENT_WAIT_INTERVAL = 0.25
+_SOURCE_TAIL_SIZE = 64 * 1024
 
 _EXTINF_RE = re.compile(r"^#EXTINF:([0-9]+(?:\.[0-9]+)?)", re.MULTILINE)
 
@@ -128,17 +134,48 @@ def parse_profile(profile: str) -> ProfileTags:
     }
 
 
-def parse_output_key(key: str) -> tuple[int | None, str]:
-    """Read the owning media item and digest from an HLS output directory name.
+def source_version(path: str) -> str | None:
+    """Identify the current source file for HLS cache lookups.
+
+    Include the final 64 KiB so tail edits also invalidate the cache on mounts
+    that preserve or round write timestamps. Read the attributes and bytes from
+    one descriptor so an atomic replacement cannot mix two files in one version.
+
+    Args:
+        path: Library path passed to the transcoder.
+
+    Returns:
+        A stable version for the regular file, or `None` if it is unavailable.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(path, flags)
+    except (FileNotFoundError, NotADirectoryError, PermissionError):
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        os.lseek(fd, max(0, info.st_size - _SOURCE_TAIL_SIZE), os.SEEK_SET)
+        digest = hashlib.sha256(dumps(file_state(info)))
+        digest.update(os.read(fd, _SOURCE_TAIL_SIZE))
+        return digest.hexdigest()
+    finally:
+        os.close(fd)
+
+
+def parse_output_key(key: str) -> tuple[int | None, str, str | None]:
+    """Read the item, media digest and source version from an HLS directory name.
 
     Args:
         key: Item-scoped cache key or a legacy directory name.
 
     Returns:
-        The item ID and media digest, or `None` and the key for unbound outputs.
+        The item ID, media digest and source version. Older outputs lack a
+        version, and unbound outputs retain their directory name as the digest.
     """
-    match = re.fullmatch(r"([1-9][0-9]{0,9})-([0-9a-f]{32})", key)
-    return (int(match[1]), match[2]) if match else (None, key)
+    match = re.fullmatch(r"([1-9][0-9]{0,9})-([0-9a-f]{32})(?:-([0-9a-f]{64}))?", key)
+    return (int(match[1]), match[2], match[3]) if match else (None, key, None)
 
 
 def output_dir(media_hash: str, profile: str) -> Path:
@@ -248,7 +285,7 @@ def scan_outputs(
 
     tasks: list[TaskSnapshot] = []
     for source_dir in sorted(path for path in root.iterdir() if path.is_dir()):
-        item_id, digest = parse_output_key(source_dir.name)
+        item_id, digest, _ = parse_output_key(source_dir.name)
         for profile_dir in sorted(
             path for path in source_dir.iterdir() if path.is_dir()
         ):

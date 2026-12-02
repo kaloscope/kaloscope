@@ -188,7 +188,7 @@ async def register_task(
         Registered task ID.
     """
     task_id = f"{source_key}:{options.profile}"
-    item_id, digest = parse_output_key(source_key)
+    item_id, digest, _ = parse_output_key(source_key)
     process_start_id = await _process_start_id(proc.pid)
     task: RuntimeTask = {
         "id": task_id,
