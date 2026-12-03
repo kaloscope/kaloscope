@@ -2,6 +2,7 @@
   import { persisted } from '$lib/stores.svelte';
   import type { Danmaku, DanmakuAnime, Definition, MediaProbe, Resp, Subtitle } from '$lib/types';
   import { isWhite } from '$lib/utils/color';
+  import { settingsWithDefaults } from '$lib/utils/preferences';
   import { escapeHTML } from '$lib/utils/text';
   import type { IconifyIcon } from 'iconify-icon';
   import { v4 as uuidv4 } from 'uuid';
@@ -28,11 +29,17 @@
     return { value: rate, label: `${rate.toFixed(1)}x` };
   });
 
-  const video = persisted<VideoSettings>('video', {
-    landscapeMode: 'rotate',
-    playbackMode: 'direct',
-    pressRate: DEFAULT_PRESS_RATE
-  });
+  const video = persisted(
+    'video',
+    settingsWithDefaults<VideoSettings>(
+      { landscapeMode: 'rotate', playbackMode: 'direct', pressRate: DEFAULT_PRESS_RATE },
+      {
+        landscapeMode: ['rotate', 'web_api'],
+        playbackMode: ['direct', 'transcode'],
+        pressRate: PRESS_RATE_OPTIONS.map((option) => option.value)
+      }
+    )
+  );
 
   // subtitle settings and types
   type SubtitleDisplayMode = 'stroke' | 'bg';
@@ -45,14 +52,20 @@
     verticalPosition: number;
   };
 
-  const subtitle = persisted<SubtitleSettings>('subtitle', {
-    autoShow: false,
-    languagePreference: '',
-    displayMode: 'stroke',
-    timeOffset: 0,
-    fontScale: 100,
-    verticalPosition: 2
-  });
+  const subtitle = persisted(
+    'subtitle',
+    settingsWithDefaults<SubtitleSettings>(
+      {
+        autoShow: false,
+        languagePreference: '',
+        displayMode: 'stroke',
+        timeOffset: 0,
+        fontScale: 100,
+        verticalPosition: 2
+      },
+      { displayMode: ['stroke', 'bg'] }
+    )
+  );
 
   type TrackWrapper = {
     id?: string | number | null;
@@ -79,16 +92,13 @@
   const DANMAKU_MERGE_MIN_COUNT = 2;
   const DANMAKU_BLOCK_PATTERN_PRESET = '^\\d+$|^\\p{P}+$';
 
-  const danmaku = persisted<DanmakuSettings>('danmaku', {
-    enabled: true,
-    blocks: [],
-    area: 75,
-    opacity: 50,
-    fontSize: 20,
-    speed: 50,
-    merge: false,
-    blockPattern: ''
-  });
+  const danmaku = persisted(
+    'danmaku',
+    settingsWithDefaults<DanmakuSettings>(
+      { enabled: true, blocks: [], area: 75, opacity: 50, fontSize: 20, speed: 50, merge: false, blockPattern: '' },
+      { blocks: ['scroll', 'top', 'bottom', 'color'] }
+    )
+  );
 
   type DanmakuMeta = DanmakuAnime & {
     episode_id: string;

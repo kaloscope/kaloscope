@@ -2,6 +2,7 @@
   import { persisted } from '$lib/stores.svelte';
   import type { Chapter, ContentBlock, ContentRun } from '$lib/types';
   import { matchChapterId } from '$lib/utils/chapter';
+  import { settingsWithDefaults } from '$lib/utils/preferences';
 
   /** Delay in ms before auto-hiding the overlay controls. */
   const CONTROLS_HIDE_DELAY = 3000;
@@ -37,16 +38,6 @@
     paddingX: number;
     sortDesc: boolean;
   };
-
-  const settings = persisted<TextViewerSettings>('text-viewer', {
-    theme: 'white',
-    font: 'system',
-    fontSize: 16,
-    lineHeight: 1.8,
-    paraSpacing: 1,
-    paddingX: 2,
-    sortDesc: false
-  });
 
   const THEMES: Record<Theme, { bg: string; text: string; muted: string; panel: string; bar: string }> = {
     white: {
@@ -114,6 +105,14 @@
     kai: '"Kaiti SC", "KaiTi", "STKaiti", "ST Kaiti", "楷体", "楷体_GB2312", serif',
     mono: '"Noto Sans Mono CJK SC", "Noto Sans Mono", "SF Mono", "Cascadia Code", monospace'
   };
+
+  const settings = persisted(
+    'text-viewer',
+    settingsWithDefaults<TextViewerSettings>(
+      { theme: 'white', font: 'system', fontSize: 16, lineHeight: 1.8, paraSpacing: 1, paddingX: 2, sortDesc: false },
+      { theme: Object.keys(THEMES), font: Object.keys(FONTS) }
+    )
+  );
 
   const SLIDER_CONFIGS = {
     fontSize: { i18n: 'media.text.font_size', min: 12, max: 28, step: 1, unit: 'px' },

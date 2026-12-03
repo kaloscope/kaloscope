@@ -56,7 +56,9 @@
   ];
 
   // the persisted theme
-  const savedTheme = persisted<string>('theme');
+  const savedTheme = persisted('theme', (value) =>
+    typeof value === 'string' && AVAILABLE_THEMES.includes(value) ? value : null
+  );
 
   // the preferred color scheme media query
   const darkMode = new MediaQuery('(prefers-color-scheme: dark)');
@@ -66,7 +68,7 @@
   import { Dropdown, Modal } from '$lib/components';
   import { _ } from '$lib/i18n';
   import { icons } from '$lib/icons';
-  import { onMount, untrack } from 'svelte';
+  import { untrack } from 'svelte';
 
   let {
     dark = 'dark',
@@ -77,6 +79,8 @@
     contentClass
   }: ThemesProps = $props();
 
+  const currentTheme = $derived(savedTheme.current ?? (darkMode.current ? dark : light));
+
   // the modal dialog for the theme switcher
   let modal: Modal;
   export const showModal = () => modal.show();
@@ -86,8 +90,7 @@
    *
    * @param theme - Theme to activate.
    */
-  function switchTheme(theme: string) {
-    savedTheme.current = theme;
+  function applyTheme(theme: string) {
     const root = document.documentElement;
     root.setAttribute('data-theme', theme);
     // synchronize the PWA theme color with the specified theme color variable
@@ -101,10 +104,7 @@
     }
   }
 
-  onMount(() => {
-    // a first visit follows the preferred color scheme
-    switchTheme(savedTheme.current || (darkMode.current ? dark : light));
-  });
+  $effect(() => applyTheme(currentTheme));
 
   // follow later changes of the preferred color scheme
   let lastMatches: boolean | undefined;
@@ -114,8 +114,8 @@
       if (lastMatches !== undefined && matches !== lastMatches) {
         const theme = savedTheme.current;
         // only switch theme if it's one of the defaults
-        if (!theme || [dark, light].includes(theme)) {
-          switchTheme(matches ? dark : light);
+        if (theme && [dark, light].includes(theme)) {
+          savedTheme.current = matches ? dark : light;
         }
       }
       lastMatches = matches;
@@ -127,9 +127,9 @@
   {#each AVAILABLE_THEMES as theme (theme)}
     <li data-theme={theme} class="rounded-field">
       <button
-        class="bg-base-100 font-sans shadow-sm hover:bg-base-300 {savedTheme.current === theme ? '[&_svg]:block' : ''}"
+        class="bg-base-100 font-sans shadow-sm hover:bg-base-300 {currentTheme === theme ? '[&_svg]:block' : ''}"
         onclick={() => {
-          switchTheme(theme);
+          savedTheme.current = theme;
         }}
       >
         <span class="size-3">
