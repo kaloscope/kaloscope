@@ -10,7 +10,6 @@
     confirm,
     Container,
     DataView,
-    FavoriteNotice,
     HCell,
     Label,
     Modal,
@@ -317,7 +316,6 @@
     </div>
   {/snippet}
 
-  <FavoriteNotice {favorites} />
   <DataView
     bind:this={view}
     bind:mode={query.view_mode as ViewMode}

@@ -5,7 +5,6 @@
     Container,
     DataView,
     Empty,
-    FavoriteNotice,
     HCell,
     Paginator,
     Search,
@@ -260,7 +259,6 @@
           {/if}
         </label>
         <div class="tab-content mt-2">
-          <FavoriteNotice favorites={tab.favorites} />
           <DataView loading={tab.loading} data={tab.resources}>
             {#snippet header()}
               <HCell width="100%" />

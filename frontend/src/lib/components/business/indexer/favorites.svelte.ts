@@ -1,8 +1,9 @@
 import { api } from '$lib/api';
-import { alert } from '$lib/components/common/notice/Alerts.svelte';
 import { user } from '$lib/stores.svelte';
 import type { Favorite, Page, Resource, Resp } from '$lib/types';
+import { pollWhileVisible } from '$lib/utils/timing';
 import { isHTTPError } from 'ky';
+import { getAbortSignal, untrack } from 'svelte';
 import { SvelteMap } from 'svelte/reactivity';
 
 // keep a pending change attached to the same account and resource across result pages
@@ -39,21 +40,18 @@ export class ResourceFavorite {
    */
   static for(indexerId: string | number, id: string, saved: boolean | null = null): ResourceFavorite {
     const key = JSON.stringify([user.current?.id, String(indexerId), String(id)]);
-    return pending.get(key) ?? new ResourceFavorite(indexerId, String(id), key, saved);
+    return untrack(() => pending.get(key)) ?? new ResourceFavorite(indexerId, String(id), key, saved);
   }
 
   /**
-   * Change a confirmed favorite or look up its state if it is unknown.
+   * Change a confirmed favorite and check the server if the write outcome is uncertain.
    *
    * @param resource - Resource metadata to save when adding a favorite.
    * @param url - Details URL to keep with the favorite.
    * @returns A promise that settles after confirmation or a recovery lookup.
    */
   async toggle(resource: Resource, url: string | null): Promise<void> {
-    if (this.busy) return;
-    if (this.saved === null) return readFavorites(this.indexerId, [this]);
-
-    if (pending.has(this.key)) return;
+    if (this.saved === null || this.busy || pending.has(this.key)) return;
     const save = !this.saved;
     this.busy = true;
     pending.set(this.key, this);
@@ -67,7 +65,6 @@ export class ResourceFavorite {
     } catch (error) {
       this.saved = null;
       if (!isHTTPError(error) || error.response.status !== 401) {
-        alert({ level: 'error', message: 'favorite_change_unconfirmed' });
         await readFavorites(this.indexerId, [this]);
       }
     } finally {
@@ -83,7 +80,7 @@ export class ResourceFavorite {
  * @param indexerId - Source indexer.
  * @param entries - Resources awaiting a status check.
  * @param signal - Cancels a lookup for superseded results.
- * @returns A promise that settles with confirmed states or an unknown state for retry.
+ * @returns A promise that settles after this batch has been checked.
  */
 async function readFavorites(
   indexerId: string | number,
@@ -101,6 +98,8 @@ async function readFavorites(
           rsrc_ids: entries.map((entry) => entry.id)
         },
         signal,
+        // this POST only reads state, so a transient failure can be retried safely
+        retry: { limit: 1, methods: ['post'], statusCodes: [408, 429, 500, 502, 503, 504], retryOnTimeout: true },
         context: { silentErrors: true }
       })
       .json<Resp<Page<Favorite>>>();
@@ -109,10 +108,33 @@ async function readFavorites(
       for (const entry of entries) entry.saved = ids.has(entry.id);
     }
   } catch {
-    // unknown entries stay available for an explicit retry
+    // unresolved entries are checked again while their results are visible
   } finally {
     for (const entry of entries) entry.busy = false;
   }
+}
+
+/**
+ * Check unresolved favorites while their results are visible and when the connection returns.
+ *
+ * @param indexerId - Source indexer.
+ * @param items - Favorite states for the current results.
+ * @param signal - Cancels outstanding reads and the reconnect listener when the results change.
+ * @returns A cleanup function that stops polling on the active page.
+ */
+export function syncUnknownFavorites(indexerId: string | number, items: ResourceFavorite[], signal: AbortSignal) {
+  /** Read only unknown entries that have no outstanding operation. */
+  function refresh() {
+    if (signal.aborted || document.hidden) return;
+    const unresolved = items.filter((entry) => entry.saved === null && !entry.busy);
+    // the favorites endpoint accepts up to 999 resource IDs per request
+    for (let start = 0; start < unresolved.length; start += 999) {
+      void readFavorites(indexerId, unresolved.slice(start, start + 999), signal);
+    }
+  }
+  untrack(refresh);
+  window.addEventListener('online', refresh, { signal });
+  return pollWhileVisible(refresh, 30_000);
 }
 
 /**
@@ -121,7 +143,7 @@ async function readFavorites(
  * @param indexerId - Source indexer.
  * @param resources - Results on the current page.
  * @param signal - Cancels lookups for a superseded page.
- * @returns Favorite controls keyed by resource ID, with a batch retry for unresolved entries.
+ * @returns Favorite states keyed by resource ID.
  */
 export function searchFavorites(indexerId: string | number, resources: Resource[], signal: AbortSignal) {
   const entries = new SvelteMap<string, ResourceFavorite>();
@@ -129,33 +151,16 @@ export function searchFavorites(indexerId: string | number, resources: Resource[
     if (id && !entries.has(String(id))) entries.set(String(id), ResourceFavorite.for(indexerId, id));
   }
   const items = Array.from(entries.values());
-  /**
-   * Identify a resource whose last check left its favorite state unknown.
-   *
-   * @param entry - Resource to check.
-   * @returns Whether a new lookup can be started for the resource.
-   */
-  function unknown(entry: ResourceFavorite): boolean {
-    return entry.saved === null && !entry.busy;
+  if (items.length && !signal.aborted) {
+    const stop = $effect.root(() => {
+      const hasUnknown = $derived(items.some((entry) => entry.saved === null));
+      $effect(() => {
+        if (hasUnknown) return syncUnknownFavorites(indexerId, items, getAbortSignal());
+      });
+    });
+    signal.addEventListener('abort', stop, { once: true });
   }
-
-  /** Retry only unresolved resources on the current results page. */
-  function retry() {
-    if (signal.aborted) return;
-    const unresolved = items.filter(unknown);
-    // the favorites endpoint accepts up to 999 resource IDs per request
-    for (let start = 0; start < unresolved.length; start += 999) {
-      void readFavorites(indexerId, unresolved.slice(start, start + 999), signal);
-    }
-  }
-  retry();
-  return {
-    entries,
-    retry,
-    get hasUnknown() {
-      return !signal.aborted && items.some(unknown);
-    }
-  };
+  return entries;
 }
 
 export type SearchFavorites = ReturnType<typeof searchFavorites>;
