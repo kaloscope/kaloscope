@@ -1,5 +1,6 @@
 <script lang="ts">
   import { tooltip } from '$lib/actions';
+  import { selectedKeys } from '$lib/components/common/interaction/Checkbox.svelte';
   import { api } from '$lib/api';
   import { registerAssistantContext } from '$lib/assistant/context';
   import { downloadPaths } from '$lib/assistant/navigation';
@@ -19,6 +20,7 @@
     Select,
     type PaginatorProps
   } from '$lib/components';
+  import { retainFailedSelection } from '$lib/components/business/download/task-actions';
   import { copyText, createLoading, createSortField } from '$lib/helpers';
   import { _, dateTime } from '$lib/i18n';
   import { icons } from '$lib/icons';
@@ -102,7 +104,6 @@
       return;
     }
     const currentKeys = new Set(tasks.map((task) => String(task.id)));
-    const selectedKeys = headerCheckbox.getSelectedKeys();
     const nextKeys = selectedKeys.filter((key) => currentKeys.has(key));
     selectedKeys.splice(0, selectedKeys.length, ...nextKeys);
   }
@@ -111,16 +112,13 @@
    * Delete selected download tasks.
    */
   function batchDelete() {
-    const currentKeys = new Set(tasks.map((task) => String(task.id)));
-    const ids = headerCheckbox
-      .getSelectedKeys()
-      .filter((key) => currentKeys.has(key))
-      .map(Number);
-    if (ids.length === 0) {
+    const keys = new Set(selectedKeys);
+    const selected = tasks.filter((task) => keys.has(String(task.id)));
+    if (!selected.length) {
       alert({ message: 'select_delete_items' });
       return;
     }
-    removeConfirm.showModal(ids);
+    removeConfirm.showModal(selected);
   }
 
   /**
@@ -223,7 +221,7 @@
   {/snippet}
   {#snippet row(task)}
     <Cell>
-      <Checkbox key={String(task.id)} />
+      <Checkbox key={String(task.id)} checked={selectedKeys.includes(String(task.id))} />
     </Cell>
     <Cell class="max-lg:hidden">
       {@const downloader = downloaders.find((d) => d.id === task.downloader_id)}
@@ -264,7 +262,7 @@
           condition: task.capabilities.includes('delete'),
           icon: icons.delete,
           text: $_('action.delete', $_('entity.task')),
-          onclick: () => removeConfirm.showModal(task.id)
+          onclick: () => removeConfirm.showModal([task])
         }
       ]}
     />
@@ -274,4 +272,10 @@
   {/snippet}
 </DataView>
 
-<DownloadRemove bind:this={removeConfirm} onconfirm={() => search(pagination.current)} />
+<DownloadRemove
+  bind:this={removeConfirm}
+  onconfirm={(results) => {
+    retainFailedSelection(selectedKeys, results);
+    search(pagination.current, pagination.size, true);
+  }}
+/>

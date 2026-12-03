@@ -3,7 +3,6 @@ from datetime import datetime
 from uuid import UUID
 
 from sanic import Blueprint, HTTPResponse, Request, empty, json
-from sanic.log import logger
 from sanic_ext import validate
 
 from app.core.constants import ENCODING
@@ -27,7 +26,10 @@ from app.models.download import (
     DownloadPlanQuery,
     DownloadPlanUpsert,
     DownloadQuery,
+    DownloadTaskAction,
+    DownloadTaskIDs,
     ReplacementDecision,
+    TaskAction,
 )
 from app.models.user import UserRole
 from app.services.download import (
@@ -43,26 +45,55 @@ from app.utils.disk import disk_usage
 download = Blueprint("download", url_prefix="/download")
 
 
-def _publish_task_action(
-    request: Request,
-    id: int,
-    command,
-    *,
-    local: bool = False,
-):
-    """Publish a deferred driver action to the synchronizer owner.
+async def _change_tasks(
+    request: Request, body: DownloadTaskIDs, action: TaskAction, *, local: bool = False
+) -> HTTPResponse:
+    """Apply a task action once per ID and return per-task outcomes.
 
     Args:
-        request: Current Sanic request.
-        id: Local `DownloadTask` ID.
-        command: Optional `(action, expected_state)` service result.
-        local: Whether deletion should include local files. Defaults to `False`.
+        request: Authenticated administrator request.
+        body: Task IDs and whether a single task should return a report.
+        action: Driver action requested for each task.
+        local: Whether deletion should include downloaded files.
+
+    Returns:
+        Ordered results for distinct IDs, or the legacy empty single-task response.
+
+    Raises:
+        Exception: Propagate the original error for a single task without a report.
     """
-    if command is None:
-        return
-    action, state = command
-    syncer: DLSyncer = request.app.ctx.dl_syncer
-    syncer.publish(id, action, state, local=local)
+    if len(body.ids) == 1 and not body.report:
+        task_id = int(body.ids[0])
+        command = await DownloadTaskService.task_command(task_id, action, local)
+        if command is not None:
+            request.app.ctx.dl_syncer.publish(task_id, *command, local=local)
+        return empty()
+
+    results = []
+    seen: set[int] = set()
+    for raw_id in dict.fromkeys(body.ids):
+        try:
+            task_id = int(raw_id)
+        except ValueError:
+            results.append(
+                {"id": raw_id, "status": "failed", "reason": ErrorCode.BAD_REQUEST}
+            )
+            continue
+        if task_id in seen:
+            continue
+        seen.add(task_id)
+        if not 0 < task_id <= 2**63 - 1:
+            results.append(
+                {"id": task_id, "status": "failed", "reason": ErrorCode.BAD_REQUEST}
+            )
+            continue
+        change = DownloadTaskAction(task_id=task_id, action=action, delete_files=local)
+        results.append(
+            await DownloadTaskService.web_action(
+                change, request.ctx.user, request.app.ctx.dl_syncer
+            )
+        )
+    return json(results)
 
 
 @download.get("/manager/list")
@@ -383,8 +414,8 @@ async def add_task(_, body: DownloadAdd) -> HTTPResponse:
 
 @download.post("/pause")
 @authorize(role=ADMIN_CHANGE.role)
-@validate(json=IDs)
-async def pause_tasks(request: Request, body: IDs) -> HTTPResponse:
+@validate(json=DownloadTaskIDs)
+async def pause_tasks(request: Request, body: DownloadTaskIDs) -> HTTPResponse:
     """Pause the download tasks.
 
     Args:
@@ -392,24 +423,15 @@ async def pause_tasks(request: Request, body: IDs) -> HTTPResponse:
         body: Record IDs to act on.
 
     Returns:
-        Empty response on success.
+        Per-task outcomes, or an empty response for a legacy single-task request.
     """
-    for id in body.ids:
-        try:
-            task_id = int(id)
-            command = await DownloadTaskService.pause(task_id)
-            _publish_task_action(request, task_id, command)
-        except Exception:
-            if len(body.ids) == 1:
-                raise
-            logger.error("Failed to pause the download task: %s", id, exc_info=True)
-    return empty()
+    return await _change_tasks(request, body, TaskAction.PAUSE)
 
 
 @download.post("/start")
 @authorize(role=ADMIN_CHANGE.role)
-@validate(json=IDs)
-async def start_tasks(request: Request, body: IDs) -> HTTPResponse:
+@validate(json=DownloadTaskIDs)
+async def start_tasks(request: Request, body: DownloadTaskIDs) -> HTTPResponse:
     """Start the download tasks.
 
     Args:
@@ -417,24 +439,15 @@ async def start_tasks(request: Request, body: IDs) -> HTTPResponse:
         body: Record IDs to act on.
 
     Returns:
-        Empty response on success.
+        Per-task outcomes, or an empty response for a legacy single-task request.
     """
-    for id in body.ids:
-        try:
-            task_id = int(id)
-            command = await DownloadTaskService.start(task_id)
-            _publish_task_action(request, task_id, command)
-        except Exception:
-            if len(body.ids) == 1:
-                raise
-            logger.error("Failed to start the download task: %s", id, exc_info=True)
-    return empty()
+    return await _change_tasks(request, body, TaskAction.RESUME)
 
 
 @download.post("/retry")
 @authorize(role=ADMIN_CHANGE.role)
-@validate(json=IDs)
-async def retry_tasks(request: Request, body: IDs) -> HTTPResponse:
+@validate(json=DownloadTaskIDs)
+async def retry_tasks(request: Request, body: DownloadTaskIDs) -> HTTPResponse:
     """Retry the download tasks.
 
     Args:
@@ -442,18 +455,9 @@ async def retry_tasks(request: Request, body: IDs) -> HTTPResponse:
         body: Record IDs to act on.
 
     Returns:
-        Empty response on success.
+        Per-task outcomes, or an empty response for a legacy single-task request.
     """
-    for id in body.ids:
-        try:
-            task_id = int(id)
-            command = await DownloadTaskService.retry(task_id)
-            _publish_task_action(request, task_id, command)
-        except Exception:
-            if len(body.ids) == 1:
-                raise
-            logger.error("Failed to retry the download task: %s", id, exc_info=True)
-    return empty()
+    return await _change_tasks(request, body, TaskAction.RETRY)
 
 
 @download.post("/delete")
@@ -467,18 +471,9 @@ async def delete_tasks(request: Request, body: DownloadDel) -> HTTPResponse:
         body: Task IDs and local file deletion option.
 
     Returns:
-        Empty response on success.
+        Per-task outcomes, or an empty response for a legacy single-task request.
     """
-    for id in body.ids:
-        try:
-            task_id = int(id)
-            command = await DownloadTaskService.delete(task_id, body.local)
-            _publish_task_action(request, task_id, command, local=body.local)
-        except Exception:
-            if len(body.ids) == 1:
-                raise
-            logger.error("Failed to delete the download task: %s", id, exc_info=True)
-    return empty()
+    return await _change_tasks(request, body, TaskAction.DELETE, local=body.local)
 
 
 @download.get("/stats")

@@ -23,7 +23,7 @@ from pydantic import ValidationError
 from sanic import Sanic
 from sanic.log import logger
 from tortoise import timezone
-from tortoise.exceptions import IntegrityError
+from tortoise.exceptions import DoesNotExist, IntegrityError
 from tortoise.expressions import F, Q, RawSQL
 from tortoise.functions import Count, Sum
 from tortoise.queryset import QuerySet
@@ -51,6 +51,7 @@ from app.core.dl.rpc import RpcDriver
 from app.core.dl.rpc.models import Method
 from app.core.dl.syncer import (
     TV_TRANSFER_DEPTH,
+    DLSyncer,
     execute_download_plan,
     notify_download_changes,
     resolve_details,
@@ -2289,12 +2290,105 @@ class DownloadTaskService(BaseService[DownloadTask], model=DownloadTask):
         return {**result, "replayed": False}
 
     @classmethod
+    async def task_command(
+        cls, id: int, action: TaskAction, local: bool = False
+    ) -> tuple[DownloadAction, DownloadState] | None:
+        """Run one task action through its driver-specific service.
+
+        Args:
+            id: Local download task ID.
+            action: Requested task action.
+            local: Whether deletion should include downloaded files.
+
+        Returns:
+            Deferred command to publish, or `None` for an immediate action.
+        """
+        if action == TaskAction.DELETE:
+            return await cls.delete(id, local)
+        commands = {
+            TaskAction.PAUSE: cls.pause,
+            TaskAction.RESUME: cls.start,
+            TaskAction.RETRY: cls.retry,
+        }
+        return await commands[action](id)
+
+    @classmethod
+    async def web_action(
+        cls, change: DownloadTaskAction, user: UserInfo, syncer: DLSyncer
+    ) -> dict:
+        """Apply one web action and report what can safely be retried.
+
+        Args:
+            change: Requested task, action and file option.
+            user: Administrator making the request.
+            syncer: Synchronizer attached to this web worker.
+
+        Returns:
+            Task ID, outcome and a stable reason for failures or uncertain delivery.
+        """
+        id = change.task_id
+        try:
+            task = await DownloadTask.get(id=id)
+            control = await cls.control(task, user)
+        except DoesNotExist:
+            return {"id": id, "status": "failed", "reason": ErrorCode.NOT_FOUND}
+        except Exception as error:
+            logger.error(
+                "Failed to prepare download task %s (%s)", id, type(error).__name__
+            )
+            reason = str(error)
+            return {
+                "id": id,
+                "status": "failed",
+                "reason": reason
+                if reason in ErrorCode
+                else ErrorCode.INTERNAL_SERVER_ERROR,
+            }
+        if change.action not in control.actions:
+            return {"id": id, "status": "failed", "reason": "action_unavailable"}
+        try:
+            result = await cls._dispatch(change, task, {}, None, syncer=syncer)
+        except Exception as error:
+            logger.warning(
+                "Failed to apply %s to download task %s (%s)",
+                change.action,
+                id,
+                type(error).__name__,
+            )
+            method = _TASK_METHODS.get(change.action)
+            if (
+                control.job is None
+                and method
+                and not _maybe_sent(error, control.driver, method)
+            ):
+                responded = (getattr(error, "extra", None) or {}).get("responded")
+                return {
+                    "id": id,
+                    "status": "failed",
+                    "reason": "downloader_rejected"
+                    if responded
+                    else "downloader_unreachable",
+                }
+            return {"id": id, "status": "uncertain", "reason": "outcome_unknown"}
+        match result["outcome"]:
+            case "queued":
+                return {"id": id, "status": "accepted"}
+            case "changed" | "deleted":
+                return {"id": id, "status": "completed"}
+            case "unavailable":
+                return {"id": id, "status": "failed", "reason": "action_unavailable"}
+            case _:
+                return {"id": id, "status": "uncertain", "reason": "outcome_unknown"}
+
+    @classmethod
     async def _dispatch(
         cls,
         change: DownloadTaskAction,
         task: DownloadTask,
         base: dict[str, Any],
-        user: UserInfo,
+        user: UserInfo | None,
+        *,
+        syncer: DLSyncer | None = None,
     ) -> dict[str, Any]:
         """Send one checked action through the shared task controls.
 
@@ -2302,20 +2396,15 @@ class DownloadTaskService(BaseService[DownloadTask], model=DownloadTask):
             change: Confirmed action.
             task: Task as reviewed.
             base: Action, task ID and name shared by every outcome.
-            user: Current account, for the actions a changed task now allows.
+            user: Review owner when the caller needs updated permitted actions.
+                Web reports only need the observed outcome.
+            syncer: Web worker's synchronizer, or the active app's for a review.
 
         Returns:
             The stored outcome of an immediate action, or a deferred action
             accepted for synchronization without an observed state change.
         """
-        if change.action == TaskAction.PAUSE:
-            command = await cls.pause(task.id)
-        elif change.action == TaskAction.RESUME:
-            command = await cls.start(task.id)
-        elif change.action == TaskAction.RETRY:
-            command = await cls.retry(task.id)
-        else:
-            command = await cls.delete(task.id, change.delete_files)
+        command = await cls.task_command(task.id, change.action, change.delete_files)
         path = DOWNLOAD_PATHS[
             "completed_downloads"
             if task.state == DownloadState.COMPLETED
@@ -2324,9 +2413,8 @@ class DownloadTaskService(BaseService[DownloadTask], model=DownloadTask):
         if command is not None:
             action, state = command
             try:
-                Sanic.get_app().ctx.dl_syncer.publish(
-                    task.id, action, state, local=change.delete_files
-                )
+                owner = syncer if syncer is not None else Sanic.get_app().ctx.dl_syncer
+                owner.publish(task.id, action, state, local=change.delete_files)
             except Exception:
                 if change.action != TaskAction.DELETE:
                     # publication may have succeeded before its wake-up failed
@@ -2375,7 +2463,11 @@ class DownloadTaskService(BaseService[DownloadTask], model=DownloadTask):
             "applied": True,
             "outcome": "changed",
             **base,
-            **await cls._task_state(current, user),
+            **(
+                await cls._task_state(current, user)
+                if user is not None
+                else {"state": current.state, "path": path}
+            ),
             "message": "Stored state after the downloader accepted it; "
             "synchronization keeps it current.",
         }

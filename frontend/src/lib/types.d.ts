@@ -964,6 +964,13 @@ export type DownloadSource = 'raw' | 'magnet' | 'torrent';
  */
 export type DownloadAction = 'pause' | 'resume' | 'cancel' | 'retry' | 'delete';
 
+/** Observed outcome for one submitted download task. */
+export type DownloadTaskActionResult = {
+  id: number;
+  status: 'completed' | 'accepted' | 'failed' | 'uncertain';
+  reason?: string;
+};
+
 /**
  * A structured failure or warning associated with an offline download.
  */

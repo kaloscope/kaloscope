@@ -1,5 +1,6 @@
 <script lang="ts">
   import { tooltip } from '$lib/actions';
+  import { selectedKeys } from '$lib/components/common/interaction/Checkbox.svelte';
   import { api } from '$lib/api';
   import { registerAssistantContext } from '$lib/assistant/context';
   import { downloadPaths } from '$lib/assistant/navigation';
@@ -20,6 +21,7 @@
     Select,
     type PaginatorProps
   } from '$lib/components';
+  import { applyTaskAction, retainFailedSelection } from '$lib/components/business/download/task-actions';
   import { DownloadState } from '$lib/enums';
   import { copyText, createLoading, createSortField } from '$lib/helpers';
   import { _ } from '$lib/i18n';
@@ -113,7 +115,6 @@
       return;
     }
     const currentKeys = new Set(tasks.map((task) => String(task.id)));
-    const selectedKeys = headerCheckbox.getSelectedKeys();
     const nextKeys = selectedKeys.filter((key) => currentKeys.has(key));
     selectedKeys.splice(0, selectedKeys.length, ...nextKeys);
   }
@@ -122,16 +123,13 @@
    * Delete selected download tasks.
    */
   function batchDelete() {
-    const currentKeys = new Set(tasks.map((task) => String(task.id)));
-    const ids = headerCheckbox
-      .getSelectedKeys()
-      .filter((key) => currentKeys.has(key))
-      .map(Number);
-    if (ids.length === 0) {
+    const keys = new Set(selectedKeys);
+    const selected = tasks.filter((task) => keys.has(String(task.id)));
+    if (!selected.length) {
       alert({ message: 'select_delete_items' });
       return;
     }
-    removeConfirm.showModal(ids);
+    removeConfirm.showModal(selected);
   }
 
   /**
@@ -139,22 +137,25 @@
    *
    * @param task - Download task.
    * @param action - Action to perform.
+   * @returns A promise that settles after handling the task outcome.
    */
-  function performTaskAction(task: DownloadTask, action: TaskAction) {
+  async function performTaskAction(task: DownloadTask, action: TaskAction) {
+    if (loadingIds.has(task.id)) return;
     loadingIds.add(task.id);
-    const startTime = new Date().getTime();
-    api
-      .post(`download/${action === 'resume' ? 'start' : action}`, { json: { ids: [task.id] } })
-      .then(() => {
-        const timeout = Math.max(0, 450 - (new Date().getTime() - startTime));
-        setTimeout(() => {
-          loadingIds.delete(task.id);
-          search(pagination.current, pagination.size, true);
-        }, timeout);
-      })
-      .catch(() => {
+    const started = Date.now();
+    const [result] = await applyTaskAction(action, [task.id]);
+    if (result.status === 'accepted') {
+      alert({ message: 'download_action_accepted' });
+    } else if (result.status !== 'completed') {
+      alert({ level: result.status === 'failed' ? 'error' : 'warning', message: result.reason ?? 'outcome_unknown' });
+    }
+    setTimeout(
+      () => {
         loadingIds.delete(task.id);
-      });
+        search(pagination.current, pagination.size, true);
+      },
+      Math.max(0, 450 - (Date.now() - started))
+    );
   }
 
   /**
@@ -264,7 +265,7 @@
   {#snippet row(task)}
     {@const state = DownloadState[task.state]}
     <Cell>
-      <Checkbox key={String(task.id)} />
+      <Checkbox key={String(task.id)} checked={selectedKeys.includes(String(task.id))} />
     </Cell>
     <Cell class="max-lg:hidden">
       {@const downloader = downloaders.find((d) => d.id === task.downloader_id)}
@@ -340,7 +341,7 @@
           condition: task.capabilities.includes('delete'),
           icon: icons.delete,
           text: $_('action.delete', $_('entity.task')),
-          onclick: () => removeConfirm.showModal(task.id)
+          onclick: () => removeConfirm.showModal([task])
         }
       ]}
     />
@@ -350,4 +351,10 @@
   {/snippet}
 </DataView>
 
-<DownloadRemove bind:this={removeConfirm} onconfirm={() => search(pagination.current)} />
+<DownloadRemove
+  bind:this={removeConfirm}
+  onconfirm={(results) => {
+    retainFailedSelection(selectedKeys, results);
+    search(pagination.current, pagination.size, true);
+  }}
+/>

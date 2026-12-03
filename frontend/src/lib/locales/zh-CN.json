@@ -467,6 +467,10 @@
       "cleanup_failed": "远端清理失败"
     },
     "delete_local": "同时删除本地文件",
+    "delete_results": "删除结果",
+    "delete_summary": "已删除 {0} 项，共 {1} 项",
+    "delete_failed": "删除失败。{0}",
+    "retry_failed": "重试失败项（{0}）",
     "batch_delete_title": "删除 {0} 个下载任务",
     "transfer": {
       "title": "完成后转移",
@@ -1078,6 +1082,11 @@
     }
   },
   "alert": {
+    "download_action_accepted": "已受理，等待下载器同步。",
+    "action_unavailable": "任务当前状态不支持此操作。",
+    "downloader_rejected": "下载器拒绝了请求。",
+    "downloader_unreachable": "无法连接下载器。",
+    "outcome_unknown": "结果未确认，请到下载器中核对任务状态。",
     "internal_server_error": "服务器内部错误",
     "unauthorized": "认证失败",
     "bad_request": "参数错误",
