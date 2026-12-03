@@ -287,6 +287,8 @@
     "execute": "执行{0}",
     "download": "下载{0}",
     "favorite": "收藏{0}",
+    "unfavorite": "取消收藏",
+    "retry_favorite_status": "重新查询收藏状态",
     "reference": "引用{0}",
     "undo": "撤销{0}",
     "redo": "重做{0}",
@@ -309,6 +311,8 @@
     "more": "更多操作"
   },
   "status": {
+    "favorite_loading": "正在查询收藏状态",
+    "favorite_unknown": "收藏状态暂时无法确认。",
     "up": "正常",
     "down": "异常",
     "unknown": "未知"
@@ -1082,6 +1086,7 @@
     }
   },
   "alert": {
+    "favorite_change_unconfirmed": "收藏操作未确认，正在重新查询状态。",
     "download_action_accepted": "已受理，等待下载器同步。",
     "action_unavailable": "任务当前状态不支持此操作。",
     "downloader_rejected": "下载器拒绝了请求。",

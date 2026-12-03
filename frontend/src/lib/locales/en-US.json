@@ -287,6 +287,8 @@
     "execute": "Execute {0}",
     "download": "Download {0}",
     "favorite": "Favorite {0}",
+    "unfavorite": "Remove from favorites",
+    "retry_favorite_status": "Check favorite status again",
     "reference": "Reference {0}",
     "undo": "Undo {0}",
     "redo": "Redo {0}",
@@ -309,6 +311,8 @@
     "more": "More Actions"
   },
   "status": {
+    "favorite_loading": "Checking favorite status",
+    "favorite_unknown": "Favorite status is currently unknown.",
     "up": "Online",
     "down": "Offline",
     "unknown": "Unknown"
@@ -1082,6 +1086,7 @@
     }
   },
   "alert": {
+    "favorite_change_unconfirmed": "Could not confirm the change. Checking favorite status again.",
     "download_action_accepted": "Accepted. Waiting for download sync.",
     "action_unavailable": "This action is unavailable in the current task state.",
     "downloader_rejected": "The downloader rejected the request.",

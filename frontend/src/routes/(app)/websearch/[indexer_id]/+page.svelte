@@ -10,15 +10,17 @@
     confirm,
     Container,
     DataView,
+    FavoriteNotice,
     HCell,
     Label,
-    markFavorites,
     Modal,
     Paginator,
     Search,
     SearchHit,
+    searchFavorites,
     Skeleton,
-    type PaginatorProps
+    type PaginatorProps,
+    type SearchFavorites
   } from '$lib/components';
   import { createFormSchema, createLoading } from '$lib/helpers';
   import { _ } from '$lib/i18n';
@@ -27,7 +29,7 @@
   import type { IndexerAuth, Page, Resource, Resp, ViewMode, ViewModes } from '$lib/types';
   import { sniffer } from '$lib/utils/browser';
   import { aspectRatio } from '$lib/utils/number';
-  import { onMount, tick, untrack } from 'svelte';
+  import { onDestroy, onMount, tick, untrack } from 'svelte';
   import { MediaQuery } from 'svelte/reactivity';
   import { queryParameters, ssp } from 'sveltekit-search-params';
   import type { PageData } from './$types';
@@ -65,6 +67,7 @@
 
   // the resources to display
   let resources: Resource[] = $state([]);
+  let favorites: SearchFavorites | undefined = $state();
   let pagination: Omit<PaginatorProps, 'current' | 'size'> = $state({ onchange: () => search(true) });
 
   // the login modal and user credentials
@@ -163,12 +166,12 @@
    */
   function search(toTop: boolean = false) {
     // abort the previous request
-    let aborted = false;
     abortController?.abort();
 
     // check if the keyword is required but not provided, or the user is not logged in
     if ((keyword?.required && !query.keyword) || (loginConfig?.required && loggedUser === null)) {
       resources = [];
+      favorites = undefined;
       pagination.total = null;
       pagination.totalPages = null;
       innerLoading.end();
@@ -178,10 +181,13 @@
 
     // execute the search request
     abortController = new AbortController();
+    const { signal } = abortController;
+    const id = indexerId;
+    const hasDetails = !!data.config.details;
     innerLoading.start();
     api
-      .post(`flow/graph/${indexerId}/execute`, {
-        signal: abortController.signal,
+      .post(`flow/graph/${id}/execute`, {
+        signal,
         json: {
           $start: 'search_start',
           page_num: query.page_num,
@@ -193,14 +199,16 @@
       })
       .json<Resp<Page<Resource>>>()
       .then(({ data }) => {
+        if (signal.aborted) return;
         if (!data || !data.items) {
           resources = [];
+          favorites = undefined;
           pagination.total = null;
           pagination.totalPages = null;
           return;
         }
         resources = data.items;
-        markFavorites(indexerId, resources);
+        favorites = hasDetails ? searchFavorites(id, data.items, signal) : undefined;
         if (data.total === null || data.total === undefined) {
           if (data.totalPages) {
             pagination.total = null;
@@ -216,16 +224,15 @@
         }
       })
       .catch((error) => {
-        if (error.name === 'AbortError') {
-          aborted = true;
-        } else {
+        if (!signal.aborted && error.name !== 'AbortError') {
           resources = [];
+          favorites = undefined;
           pagination.total = null;
           pagination.totalPages = null;
         }
       })
       .finally(() => {
-        if (!aborted) {
+        if (!signal.aborted) {
           innerLoading.end();
           outerLoading.end();
           tick().then(() => {
@@ -272,6 +279,7 @@
       });
     }
   });
+  onDestroy(() => abortController?.abort());
   onMount(() =>
     registerAssistantContext(() => {
       const workflowId = Number(indexerId);
@@ -309,6 +317,7 @@
     </div>
   {/snippet}
 
+  <FavoriteNotice {favorites} />
   <DataView
     bind:this={view}
     bind:mode={query.view_mode as ViewMode}
@@ -381,12 +390,26 @@
       <HCell width={['6rem', '3rem']} />
     {/snippet}
     {#snippet row(rsrc)}
-      <SearchHit mode="table" {rsrc} {indexerId} indexerConfig={data.config} coverRatio={display?.cover_ratio} />
+      <SearchHit
+        mode="table"
+        {rsrc}
+        {indexerId}
+        {favorites}
+        indexerConfig={data.config}
+        coverRatio={display?.cover_ratio}
+      />
     {/snippet}
 
     <!-- grid view -->
     {#snippet item(rsrc)}
-      <SearchHit mode="grid" {rsrc} {indexerId} indexerConfig={data.config} coverRatio={display?.cover_ratio} />
+      <SearchHit
+        mode="grid"
+        {rsrc}
+        {indexerId}
+        {favorites}
+        indexerConfig={data.config}
+        coverRatio={display?.cover_ratio}
+      />
     {/snippet}
 
     {#snippet paginator(disabled)}

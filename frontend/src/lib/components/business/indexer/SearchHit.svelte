@@ -1,14 +1,15 @@
 <script lang="ts" module>
   import { goto } from '$app/navigation';
-  import { api } from '$lib/api';
-  import type { Favorite, IndexerConfig, Page, Resource, Resp, ViewMode } from '$lib/types';
+  import type { IndexerConfig, Resource, ViewMode } from '$lib/types';
   import { aspectRatio } from '$lib/utils/number';
+  import { ResourceFavorite, type SearchFavorites } from './favorites.svelte';
 
   type SearchHitProps = {
     indexerId?: string | number;
     indexerConfig: IndexerConfig;
     mode: ViewMode;
     rsrc: Resource;
+    favorites?: SearchFavorites;
     coverRatio?: string | null;
     searchButton?: boolean;
   };
@@ -37,81 +38,56 @@
       goto(`/websearch/global?restore=false&keyword=${encodeURIComponent(title)}`);
     }
   }
-
-  /**
-   * Fill in the favorite status of the supplied resources.
-   *
-   * @param indexerId - Indexer ID.
-   * @param rsrcs - Resources to mark.
-   * @param signal - Signal for cancelling a superseded lookup.
-   * @returns The resources with their favorite status.
-   */
-  export async function markFavorites(indexerId: string | number, rsrcs: Resource[], signal?: AbortSignal) {
-    const rsrcIds = rsrcs.map((r) => r.id).filter((id) => !!id);
-    if (indexerId && rsrcIds.length > 0) {
-      await api
-        .post('user/favorite/list', {
-          signal,
-          json: {
-            page_num: 1,
-            page_size: rsrcs.length,
-            indexer_id: indexerId,
-            rsrc_ids: rsrcIds
-          }
-        })
-        .json<Resp<Page<Favorite>>>()
-        .then(({ data }) => {
-          if (!signal?.aborted && data?.items) {
-            const favorites = data.items.map((f) => f.rsrc_id);
-            // update the resources with the favorite status
-            rsrcs.forEach((r) => {
-              r.favorite = r.id ? favorites.includes(String(r.id)) : false;
-            });
-          }
-        });
-    }
-    return rsrcs;
-  }
 </script>
 
 <script lang="ts">
-  import { Badge, Button, Cell, Image, Rating, Ranking, Uploader, downloadPrompt } from '$lib/components';
+  import { Badge, Button, Cell, Image, Rating, Ranking, Uploader, downloadPrompt, type Action } from '$lib/components';
   import { _ } from '$lib/i18n';
   import { icons } from '$lib/icons';
   import { user } from '$lib/stores.svelte';
 
-  let { indexerId, indexerConfig, mode, rsrc, coverRatio, searchButton }: SearchHitProps = $props();
+  let { indexerId, indexerConfig, mode, rsrc, favorites, coverRatio, searchButton }: SearchHitProps = $props();
   let detailsConfig = $derived(indexerConfig.details);
   let hasRanking = $derived(rsrc.ranking !== null && rsrc.ranking !== undefined);
   // the details page link, or `undefined` when the indexer has no details page
   let href = $derived(detailsRoute(rsrc.id) ?? undefined);
 
-  /**
-   * Mark a resource as favorite.
-   *
-   * @param rsrc - Resource to mark.
-   */
-  function favorite(rsrc: Resource) {
-    api.post(`flow/indexer/${indexerId}/favorite`, {
-      json: {
-        rsrc_id: rsrc.id,
-        rsrc: rsrc,
-        url: detailsRoute(rsrc.id)
-      }
-    });
-    rsrc.favorite = true;
-  }
+  const favorite = $derived.by(() => {
+    if (!indexerId || !rsrc.id || !detailsConfig) return;
+    if (favorites) return favorites.entries.get(String(rsrc.id));
+    if (typeof rsrc.favorite === 'boolean') return ResourceFavorite.for(indexerId, rsrc.id, rsrc.favorite);
+  });
+  const favoriteAction: Action = $derived.by(() => {
+    if (!favorite) return { condition: false };
+    const { saved, busy } = favorite;
+    let icon = saved ? icons.starFilled : icons.star;
+    let label = saved ? 'action.unfavorite' : 'action.favorite';
+    if (saved === null) {
+      icon = icons.questionCircle;
+      label = busy ? 'status.favorite_loading' : 'action.retry_favorite_status';
+    }
+    return {
+      icon,
+      text: $_(label),
+      class: saved ? '[&_iconify-icon]:text-yellow-500' : '',
+      disabled: busy,
+      loading: busy,
+      onclick: toggleFavorite
+    };
+  });
 
   /**
-   * Unmark a resource as favorite.
+   * Update the selected search result and retain confirmed changes on dashboard resources.
    *
-   * @param rsrc - Resource to unmark.
+   * @returns A promise that settles after the favorite status is checked.
    */
-  function unfavorite(rsrc: Resource) {
-    api.post(`flow/indexer/${indexerId}/unfavorite`, {
-      json: { rsrc_id: rsrc.id }
-    });
-    rsrc.favorite = false;
+  async function toggleFavorite(): Promise<void> {
+    const entry = favorite;
+    if (!entry || entry.busy) return;
+    const resource = rsrc;
+    const onDashboard = !favorites;
+    await entry.toggle(resource, href ?? null);
+    if (onDashboard && entry.saved !== null) resource.favorite = entry.saved;
   }
 
   /**
@@ -186,13 +162,7 @@
   </Cell>
   <Cell
     actions={[
-      {
-        condition: !!detailsConfig && rsrc.favorite !== undefined,
-        icon: rsrc.favorite ? icons.starFilled : icons.star,
-        class: rsrc.favorite ? '[&_iconify-icon]:text-yellow-500' : '',
-        text: $_('action.favorite'),
-        onclick: () => (rsrc.favorite ? unfavorite(rsrc) : favorite(rsrc))
-      },
+      favoriteAction,
       {
         condition: !!rsrc.link && user.current?.role === 'admin',
         icon: icons.download,
@@ -231,15 +201,8 @@
       <div
         class="absolute top-0 right-0 z-1 flex gap-1.5 p-1.5 opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 {transClass}"
       >
-        {#if detailsConfig && rsrc.favorite !== undefined}
-          <Button
-            icon={rsrc.favorite ? icons.starFilled : icons.star}
-            class="{rsrc.favorite ? '[&_iconify-icon]:text-yellow-500' : ''} {btnClass}"
-            onclick={(event) => {
-              event.stopPropagation();
-              rsrc.favorite ? unfavorite(rsrc) : favorite(rsrc);
-            }}
-          />
+        {#if favorite}
+          <Button {...favoriteAction} class="{favoriteAction.class} {btnClass}" />
         {/if}
         {#if rsrc.link && user.current?.role === 'admin'}
           <Button
