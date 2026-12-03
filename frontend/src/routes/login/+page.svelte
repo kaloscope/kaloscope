@@ -18,9 +18,7 @@
     password: password().maxlength(64).autocomplete('current-password')
   }));
 
-  // local state for auto-fill from query params
   let usernameValue = $state('');
-  let passwordValue = $state('');
 
   /**
    * Login user with given data and redirect to home page.
@@ -42,38 +40,24 @@
       });
   }
 
-  onMount(() => {
+  onMount(async () => {
+    const username = page.url.searchParams.get('username');
+    if (username !== null) {
+      usernameValue = username;
+      const url = new URL(page.url.href);
+      url.searchParams.delete('username');
+      await goto(url, { replace: true, reset: false });
+    }
+
     // redirect to home page if user is already logged in
     if (token.current) {
       goto('/');
       return;
     }
 
-    // auto-fill form from query params
-    const params = page.url.searchParams;
-    const username = params.get('username');
-    const password = params.get('password');
-
-    if (username || password) {
-      if (username) usernameValue = username;
-      if (password) passwordValue = password;
-
-      // remove query params from URL after filling
-      const url = new URL(page.url.href);
-      url.searchParams.delete('username');
-      url.searchParams.delete('password');
-      goto(url, { replaceState: true });
-    }
-
     // check if there are any users, if not redirect to setup page
-    api
-      .get('user/count')
-      .json<Resp<number>>()
-      .then(({ data }) => {
-        if (!data) {
-          goto('/setup');
-        }
-      });
+    const { data } = await api.get('user/count').json<Resp<number>>();
+    if (!data) goto('/setup');
   });
 </script>
 
@@ -103,12 +87,12 @@
             <Label>{$_('field.username')}</Label>
             <label class="input w-full">
               <iconify-icon icon={icons.user}></iconify-icon>
-              <input class="grow" {...schema.username} bind:value={usernameValue} />
+              <input class="grow" {...schema.username} value={usernameValue} />
             </label>
             <Label>{$_('field.password')}</Label>
             <label class="input w-full">
               <iconify-icon icon={icons.key}></iconify-icon>
-              <input class="grow" {...schema.password} bind:value={passwordValue} />
+              <input class="grow" {...schema.password} />
             </label>
             <button type="submit" class="btn mt-6 h-11 rounded-full shadow-sm btn-primary" disabled={$loading !== null}>
               {$_('app.login')}
