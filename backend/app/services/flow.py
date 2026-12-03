@@ -23,8 +23,10 @@ from apscheduler.triggers.cron import CronTrigger
 from pydantic import ValidationError
 from sanic.log import logger
 from sanic.request.form import File
-from tortoise import Tortoise, timezone
+from tortoise import timezone
 from tortoise.expressions import F, Q, RawSQL
+from tortoise.query_utils import Prefetch
+from tortoise.queryset import QuerySet
 from tortoise.transactions import atomic, in_transaction
 
 from app.core.config import KaloscopeConfig
@@ -263,31 +265,55 @@ class FlowTemplateService(BaseService[FlowTemplate], model=FlowTemplate):
         )
 
     @classmethod
-    async def get_newest(cls, tmpl: dict) -> dict | None:
-        """Get newest template for the same repo and path.
-
-        Args:
-            tmpl: Serialized template dict.
+    def with_updates(cls) -> QuerySet[FlowTemplate]:
+        """Load referenced templates with their repository and available update ID.
 
         Returns:
-            Serialized newest template dict, or `None` if no newer template exists.
+            Templates annotated with the highest revision marked newest for the
+            same repository and path, excluding the referenced revision itself.
         """
-        newest = (
-            await FlowTemplate.filter(
-                repo_id=tmpl["repo"]["repo_name"],
-                path=tmpl["path"],
-                newest=True,
+        return (
+            FlowTemplate.all()
+            .select_related("repo")
+            .annotate(
+                update_id=RawSQL(
+                    """(SELECT candidate.id FROM flow_template AS candidate
+                    WHERE candidate.repo_id = flow_template.repo_id
+                      AND candidate.path = flow_template.path
+                      AND candidate.newest AND candidate.id != flow_template.id
+                    ORDER BY candidate.revision DESC LIMIT 1)"""
+                )
             )
-            .exclude(id=tmpl["id"])
-            .first()
         )
-        if newest is None:
-            return None
-        return await cls.dump(newest)
 
 
 class FlowGraphService(BaseService[FlowGraph], model=FlowGraph):
     """Manage workflows, their published configuration and access rules."""
+
+    @classmethod
+    def search_indexers(cls, user: UserInfo) -> QuerySet[FlowGraph]:
+        """Select authorized indexers with a published search entry.
+
+        Args:
+            user: Authenticated account with its current indexer permissions.
+
+        Returns:
+            Searchable workflows, including preview-only indexers.
+        """
+        query = FlowGraph.filter(
+            category=GraphCategory.INDEXER, state__not=GraphState.DRAFT
+        )
+        if user.role != UserRole.ADMIN:
+            query = query.filter(id__in=user.perms.indexer_ids if user.perms else [])
+        return query.annotate(
+            searchable=RawSQL(
+                """EXISTS (SELECT 1 FROM json_each(definition, '$.nodes') AS node
+                   WHERE json_type(definition, '$.nodes') = 'array'
+                     AND node.type = 'object'
+                     AND json_extract(node.value, '$.data."$schema"') = 'search_start'
+                )"""
+            )
+        ).filter(searchable=1)
 
     @classmethod
     async def indexer_auth(
@@ -332,7 +358,7 @@ class FlowGraphService(BaseService[FlowGraph], model=FlowGraph):
             user: Authenticated user with permissions loaded by `authorize`.
 
         Returns:
-            Workflow page without drafts, definitions, or logs.
+            Workflow metadata, execution statistics and available template updates.
         """
         queries = []
         if query.name:
@@ -345,18 +371,44 @@ class FlowGraphService(BaseService[FlowGraph], model=FlowGraph):
             queries.append(Q(category=query.category))
         if user.role != UserRole.ADMIN:
             queries.append(Q(id__in=user.perms.indexer_ids if user.perms else []))
-        page = await FlowGraph.page(*queries, **query.page_params)
-        result = await cls.dump_page(page, exclude={"draft", "definition", "logs"})
-        for graph in result["items"]:
-            graph["downloadable_search"] = (
-                graph["category"] == GraphCategory.INDEXER
-                and graph["state"] != GraphState.DRAFT
-                and "search_start" in graph["node_types"]
-                and not graph["only_preview"]
+        page = await FlowGraph.page(
+            *queries,
+            **query.page_params,
+            prefetch=(
+                Prefetch(
+                    "logs",
+                    FlowLog.all().only("id", "graph_id", "started_at", "ended_at"),
+                ),
+                Prefetch("tmpl", FlowTemplateService.with_updates()),
+            ),
+        )
+        update_ids = {
+            graph.tmpl.update_id
+            for graph in page.items
+            if graph.tmpl and graph.tmpl.update_id
+        }
+        updates = {}
+        if update_ids:
+            updates = {
+                tmpl["id"]: tmpl
+                for tmpl in await FlowTemplateService.dump_list(
+                    FlowTemplate.filter(id__in=update_ids)
+                )
+            }
+        model = FlowGraph.pydantic(exclude=("draft", "definition", "logs"))
+        items = []
+        for graph in page.items:
+            item = model.model_validate(graph).model_dump()
+            item["downloadable_search"] = (
+                graph.category == GraphCategory.INDEXER
+                and graph.state != GraphState.DRAFT
+                and "search_start" in item["node_types"]
+                and not item["only_preview"]
             )
-            if tmpl := graph["tmpl"]:
-                graph["newest_tmpl"] = await FlowTemplateService.get_newest(tmpl)
-        return result
+            if graph.tmpl:
+                item["newest_tmpl"] = updates.get(graph.tmpl.update_id)
+            items.append(item)
+        return {"total": page.total, "items": items}
 
     @classmethod
     async def require_indexer(cls, indexer_id: int, user: UserInfo) -> FlowGraph:
@@ -1603,32 +1655,45 @@ class FlowTriggerService(BaseService[FlowTrigger], model=FlowTrigger):
             A list of dictionaries containing the flow trigger details in stored
             order. With `unpublished`, each also has a `published` flag.
         """
-        conn = Tortoise.get_connection("default")
-        triggers = await conn.execute_query_dict(
-            """
-            SELECT
-                t.id,
-                t.graph_id,
-                g.name graph_name,
-                t.asynchronous,
-                g.state != 'draft' published
-            FROM flow_trigger t
-            INNER JOIN flow_graph g ON g.id = t.graph_id
-            WHERE
-                (? OR g.state != 'draft')
-            AND g.category = ?
-            AND t.rel_id = ?
-            ORDER BY t.priority ASC
-            """,
-            [unpublished, category.value, rel_id],
+        grouped = await cls.get_triggers_by_relation(
+            category, [rel_id], unpublished=unpublished
         )
-        for trigger in triggers:
-            # convert the asynchronous flag to a boolean
-            trigger["asynchronous"] = bool(trigger["asynchronous"])
-            published = bool(trigger.pop("published"))
+        return grouped.get(rel_id, [])
+
+    @classmethod
+    async def get_triggers_by_relation(
+        cls, category: GraphCategory, rel_ids: list[int], *, unpublished: bool = False
+    ) -> dict[int, list[dict]]:
+        """Group ordered workflow bindings for the requested relations.
+
+        Args:
+            category: Category of the bound workflow.
+            rel_ids: Relations visible to the caller.
+            unpublished: Whether to include drafts and mark publication state.
+
+        Returns:
+            Bindings by relation ID, with each list in execution order.
+        """
+        if not rel_ids:
+            return {}
+        query = FlowTrigger.filter(rel_id__in=rel_ids, graph__category=category)
+        if not unpublished:
+            query = query.exclude(graph__state=GraphState.DRAFT)
+        rows = await query.order_by("rel_id", "priority").values(
+            "rel_id",
+            "id",
+            "graph_id",
+            "asynchronous",
+            graph_name="graph__name",
+            state="graph__state",
+        )
+        grouped: dict[int, list[dict]] = {}
+        for trigger in rows:
+            state = trigger.pop("state")
             if unpublished:
-                trigger["published"] = published
-        return triggers
+                trigger["published"] = state != GraphState.DRAFT
+            grouped.setdefault(trigger.pop("rel_id"), []).append(trigger)
+        return grouped
 
     @classmethod
     async def fire(

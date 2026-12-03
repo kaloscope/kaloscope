@@ -1868,18 +1868,23 @@ class MediaLibService(BaseService[MediaLib], model=MediaLib):
         if (allowed := accessible_library_ids(user)) is not None:
             queries.append(Q(id__in=allowed))
         libraries = await cls.dump_list(MediaLib.filter(*queries))
+        if not libraries:
+            return []
+        lib_ids = [lib["id"] for lib in libraries]
         scanning = {
             lib_id
             for lib_id, payload in await MediaEvent.filter(
-                lib_id__in=[lib["id"] for lib in libraries], event_type="reconcile"
+                lib_id__in=lib_ids, event_type="reconcile"
             ).values_list("lib_id", "payload")
             if (payload or {}).get("state") != "failed"
         }
-        unpublished = stored_bindings and user.role == UserRole.ADMIN
+        triggers = await FlowTriggerService.get_triggers_by_relation(
+            GraphCategory.INGEST,
+            lib_ids,
+            unpublished=stored_bindings and user.role == UserRole.ADMIN,
+        )
         for lib in libraries:
-            lib["triggers"] = await FlowTriggerService.get_triggers(
-                GraphCategory.INGEST, lib["id"], unpublished=unpublished
-            )
+            lib["triggers"] = triggers.get(lib["id"], [])
             lib["scanning"] = watcher.is_scanning(lib["dir"]) or lib["id"] in scanning
         return libraries
 

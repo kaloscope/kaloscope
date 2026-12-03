@@ -1,6 +1,6 @@
 import { api } from '$lib/api';
 import { icons } from '$lib/icons';
-import type { FlowGraph, Menu, Page, Resp } from '$lib/types';
+import type { FlowGraph, Menu, Resp } from '$lib/types';
 import type { LayoutLoad } from './$types';
 
 /**
@@ -26,30 +26,16 @@ export const load: LayoutLoad = async () => {
     }
   ];
 
-  await api
-    .get('flow/graph/list', {
-      searchParams: [
-        ['page_num', 0],
-        ['ordering', 'name'],
-        ['category', 'indexer'],
-        ['states', 'modified'],
-        ['states', 'published']
-      ]
-    })
-    .json<Resp<Page<FlowGraph>>>()
-    .then(({ data }) => {
-      let graphs = data.items;
-      graphs = graphs.filter((g) => g.node_types.includes('search_start'));
-      menus.push({
-        title: 'nav.websearch.indexers',
-        routes: graphs.map((graph) => ({
-          title: graph.name,
-          path: `/websearch/${graph.id}`,
-          icon: graph.icon ?? icons.globe,
-          translate: false
-        }))
-      });
-    });
+  const { data: indexers } = await api.get('flow/indexer/list').json<Resp<Pick<FlowGraph, 'id' | 'name' | 'icon'>[]>>();
+  menus.push({
+    title: 'nav.websearch.indexers',
+    routes: indexers.map((indexer) => ({
+      title: indexer.name,
+      path: `/websearch/${indexer.id}`,
+      icon: indexer.icon ?? icons.globe,
+      translate: false
+    }))
+  });
 
   return { menus };
 };
