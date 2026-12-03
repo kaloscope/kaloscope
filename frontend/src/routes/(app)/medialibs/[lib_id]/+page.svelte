@@ -10,14 +10,14 @@
     BatchPlanDialog,
     Container,
     DataView,
+    Empty,
     Image,
     MediaActions,
     MediaLibEmpty,
     Paginator,
     Rating,
     Search,
-    Skeleton,
-    type PaginatorProps
+    Skeleton
   } from '$lib/components';
   import { LibType } from '$lib/enums';
   import { createLoading } from '$lib/helpers';
@@ -27,8 +27,9 @@
   import type { MediaItem, Page, Resp } from '$lib/types';
   import { describeEmptyReview, reviewItemDeletion } from '$lib/utils/media-batches';
   import { compactRecord } from '$lib/utils/object';
-  import { debounce } from '$lib/utils/timing';
-  import { onMount, tick, untrack } from 'svelte';
+  import { debounce, pollWhileVisible } from '$lib/utils/timing';
+  import { isHTTPError } from 'ky';
+  import { getAbortSignal, onDestroy, onMount, tick, untrack } from 'svelte';
   import { MediaQuery } from 'svelte/reactivity';
   import { queryParameters, ssp } from 'sveltekit-search-params';
   import type { PageData } from './$types';
@@ -55,11 +56,12 @@
   let view: DataView<MediaItem> | undefined = $state();
 
   // the items to display
-  let items: MediaItem[] = $state([]);
+  let result = $state.raw<Page<MediaItem> | null>(null);
+  const items = $derived(result?.items ?? []);
+  let listError = $state('');
   let backdrop: string | null = $derived(items.length > 0 ? (items[0].backdrop ?? items[0].poster) : null);
   // wait for the pointer to settle so sweeping across posters only switches to the last one hovered
   const hoverBackdrop = debounce((item: MediaItem) => (backdrop = item.backdrop ?? item.poster ?? backdrop), 150);
-  let pagination: Omit<PaginatorProps, 'current' | 'size'> = $state({ onchange: () => search(true) });
 
   // the loading states
   const outerLoading = createLoading();
@@ -71,8 +73,13 @@
   let selected: number[] = $state([]);
   let planDialog: BatchPlanDialog | undefined = $state();
 
-  // the abort controller
   let abortController: AbortController | null = null;
+  let queryKey = '';
+  let disposed = false;
+  onDestroy(() => {
+    disposed = true;
+    abortController?.abort();
+  });
 
   // the standalone display mode media query
   const standaloneMode = new MediaQuery('(display-mode: standalone)');
@@ -156,58 +163,94 @@
   }
 
   /**
-   * Search for media items.
+   * Load a library page, retaining a previous result only for the same account and query.
    *
    * @param toTop - Whether to scroll to the top of the page after the search.
+   * @returns A promise that settles when this request finishes or is superseded.
    */
-  function search(toTop: boolean = false) {
-    let aborted = false;
-    // abort the previous request
+  async function search(toTop: boolean = false): Promise<void> {
+    if (disposed || !lib || !user.current) return;
+    const searchParams = {
+      lib_id: lib.id,
+      keyword: query.keyword,
+      page_num: query.page_num,
+      page_size: query.page_size
+    };
+    const key = JSON.stringify([user.current.id, searchParams]);
     abortController?.abort();
-    // execute the search request
     abortController = new AbortController();
-    innerLoading.start();
-    api
-      .get('media/list', {
-        signal: abortController.signal,
-        searchParams: {
-          page_num: query.page_num,
-          page_size: query.page_size,
-          lib_id: page.params.lib_id ?? '',
-          keyword: query.keyword
-        }
-      })
-      .json<Resp<Page<MediaItem>>>()
-      .then(({ data }) => {
-        items = data.items;
-        pagination.total = data.total;
+    const { signal } = abortController;
+    if (key !== queryKey) {
+      queryKey = key;
+      result = null;
+      listError = '';
+      selected = [];
+    }
+    const restoreScroll = toTop || !result;
+    if (!result && !listError) innerLoading.start();
+    try {
+      const { data } = await api
+        .get('media/list', {
+          signal,
+          searchParams,
+          context: { silentErrors: true },
+          retry: { limit: 1, statusCodes: [408, 429, 500, 502, 503, 504], retryOnTimeout: true }
+        })
+        .json<Resp<Page<MediaItem>>>();
+      if (signal.aborted) return;
+      if (!Array.isArray(data?.items)) throw new TypeError('Expected a page of media items.');
+      result = data;
+      listError = '';
+      selected = [];
+    } catch (error) {
+      if (signal.aborted) return;
+      const status = isHTTPError(error) ? error.response.status : undefined;
+      listError = 'media.list_failed';
+      if (status && status >= 400 && status < 500 && status !== 408 && status !== 429) {
+        result = null;
         selected = [];
-      })
-      .catch((error) => {
-        if (error.name === 'AbortError') {
-          aborted = true;
-        } else {
-          items = [];
-          pagination.total = 0;
+        listError = 'alert.bad_request';
+        if (status === 401 || status === 403) listError = 'alert.permission_denied';
+        if (status === 404) listError = 'alert.not_found';
+      }
+    } finally {
+      if (!signal.aborted) {
+        innerLoading.end();
+        outerLoading.end();
+        if (result && restoreScroll) {
+          await tick();
+          if (!signal.aborted) restorePosition(standaloneMode.current ? view : window, toTop);
         }
-      })
-      .finally(() => {
-        if (!aborted) {
-          innerLoading.end();
-          outerLoading.end();
-          tick().then(() => {
-            restorePosition(standaloneMode.current ? view : window, toTop);
-          });
-        }
-      });
+        if (!signal.aborted) abortController = null;
+      }
+    }
   }
 
-  let _libId: string | null = null;
+  /** Retry the current failed read once when no request is already in progress. */
+  function retryList() {
+    if (!document.hidden && !abortController && listError === 'media.list_failed') void search();
+  }
+
   $effect(() => {
-    if (_libId !== libId) {
+    if (listError !== 'media.list_failed') return;
+    window.addEventListener('online', retryList, { signal: getAbortSignal() });
+    return pollWhileVisible(retryList, 30_000);
+  });
+
+  let previousLibrary = '';
+  $effect(() => {
+    const current = JSON.stringify([user.current?.id, libId, !!lib]);
+    if (current !== previousLibrary) {
+      previousLibrary = current;
       untrack(() => {
         // check if the library ID is valid
-        if (!data.menus[0]?.routes.some((r) => r.path === `/medialibs/${libId}`)) {
+        if (!user.current || !lib) {
+          abortController?.abort();
+          abortController = null;
+          result = null;
+          listError = '';
+          selected = [];
+          if (!user.current) return;
           const route = data.menus[0]?.routes[0]?.path;
           if (!route) {
             setTimeout(() => {
@@ -230,7 +273,6 @@
         query.page_num = Number(params.get('page_num')) || 1;
         query.page_size = Number(params.get('page_size')) || 20;
         search();
-        _libId = libId;
       });
     }
   });
@@ -304,6 +346,18 @@
               <iconify-icon icon={selecting ? icons.dismiss : icons.listCheck} width="1rem" aria-hidden="true"
               ></iconify-icon>
             </button>
+          </div>
+        {/if}
+      {/snippet}
+
+      {#snippet empty()}
+        {#if listError || (result && !result.total)}
+          <div role="status" class="w-full">
+            <Empty title={$_(listError || (query.keyword ? 'media.no_matches' : 'media.library_empty'))}>
+              {#if listError === 'media.list_failed'}
+                <button type="button" class="empty-action" onclick={retryList}>{$_('action.reload')}</button>
+              {/if}
+            </Empty>
           </div>
         {/if}
       {/snippet}
@@ -388,7 +442,13 @@
       {/snippet}
 
       {#snippet paginator(disabled)}
-        <Paginator {disabled} {...pagination} bind:current={query.page_num} size={query.page_size} />
+        <Paginator
+          {disabled}
+          total={result?.total}
+          bind:current={query.page_num}
+          size={query.page_size}
+          onchange={() => search(true)}
+        />
       {/snippet}
     </DataView>
   </Container>

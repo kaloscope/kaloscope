@@ -55,6 +55,8 @@ export const api = ky.create({
           if (unauthorized) {
             token.current = null;
             user.current = null;
+            // the login form handles its own rejected submission in place
+            if (options.context.loginForm) return error;
             if (!options.context.layoutLoad) goto('/login');
           }
 

@@ -6,6 +6,9 @@
     "setup_description": "首次使用需要创建一个管理员账户",
     "setup_create_admin": "创建管理员账户",
     "login": "登录",
+    "login_connection_failed": "无法连接到服务器，请检查网络后重试。",
+    "login_credentials_invalid": "用户名或密码有误。",
+    "login_unavailable": "暂时无法登录，请稍后重试。",
     "logout": "退出登录",
     "switch_theme": "切换主题",
     "switch_language": "切换语言",
@@ -483,6 +486,9 @@
     }
   },
   "media": {
+    "library_empty": "媒体库暂无内容",
+    "no_matches": "没有找到匹配的媒体",
+    "list_failed": "媒体库加载失败",
     "play": "播放",
     "continue_play": "继续播放",
     "read": "阅读",
@@ -686,6 +692,8 @@
       "live_tip": "直播"
     },
     "batch": {
+      "deleted_count": "已删除 {0} 项",
+      "removed_count": "已从媒体库移除 {0} 项",
       "title": "批量操作",
       "delete_items": "删除 {0, number} 项",
       "unavailable": "此操作计划已失效",

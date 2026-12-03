@@ -110,6 +110,20 @@
       count: counts[value]
     }));
   });
+  const progressText = $derived.by(() => {
+    if (!batch) return '';
+    const { done, skipped, failures, uncertain, remaining } = batch.counts;
+    if (batch.operation === 'delete' && batch.state === 'finished' && batch.outcome === 'partial') {
+      const parts = [$_(hiding ? 'media.batch.removed_count' : 'media.batch.deleted_count', [done])];
+      for (const group of groups) {
+        if (group.count && group.value !== 'done' && group.value !== 'blocked') {
+          parts.push($_('media.batch.reason_count', [$_(`media.batch.status.${group.value}`), $number(group.count)]));
+        }
+      }
+      return parts.join(' · ');
+    }
+    return $_('media.batch.progress', [$number(done), $number(skipped + failures + uncertain), $number(remaining)]);
+  });
   const dialogTitle = $derived.by(() => {
     if (!batch?.hideable) {
       return $_('media.batch.title');
@@ -400,13 +414,7 @@
       <div class="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-sm" role="status">
         <progress class="progress w-40" value={batch.planned.units - batch.counts.remaining} max={batch.planned.units}
         ></progress>
-        <span>
-          {$_('media.batch.progress', [
-            $number(batch.counts.done),
-            $number(batch.counts.skipped + batch.counts.failures + batch.counts.uncertain),
-            $number(batch.counts.remaining)
-          ])}
-        </span>
+        <span>{progressText}</span>
         {#if batch.state === 'running'}
           <button
             type="button"

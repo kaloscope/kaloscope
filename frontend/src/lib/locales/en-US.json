@@ -6,6 +6,9 @@
     "setup_description": "Create an admin account to get started",
     "setup_create_admin": "Create Admin Account",
     "login": "Log In",
+    "login_connection_failed": "Couldn’t reach the server. Check your connection and try again.",
+    "login_credentials_invalid": "Incorrect username or password.",
+    "login_unavailable": "Couldn’t log in. Try again later.",
     "logout": "Log Out",
     "switch_theme": "Switch Theme",
     "switch_language": "Switch Language",
@@ -483,6 +486,9 @@
     }
   },
   "media": {
+    "library_empty": "This library is empty",
+    "no_matches": "No media matches your search",
+    "list_failed": "Couldn’t load this library",
     "play": "Play",
     "continue_play": "Continue Playing",
     "read": "Read",
@@ -686,6 +692,8 @@
       "live_tip": "Live"
     },
     "batch": {
+      "deleted_count": "{0, plural, one {Deleted # item} other {Deleted # items}}",
+      "removed_count": "{0, plural, one {Removed # item from the library} other {Removed # items from the library}}",
       "title": "Batch Operations",
       "delete_items": "Delete {0, plural, one {# item} other {# items}}",
       "unavailable": "This plan is no longer available.",

@@ -36,6 +36,7 @@
   import { _ } from '$lib/i18n';
   import { icons } from '$lib/icons';
   import { debounce } from '$lib/utils/timing';
+  import { onDestroy } from 'svelte';
 
   let {
     value = $bindable(),
@@ -72,8 +73,12 @@
     _value = value;
   });
 
-  // the debounced search event handler
+  // discard pending input when navigation removes this search field
+  let active = true;
+  onDestroy(() => (active = false));
+
   const _onsearch = debounce((newValue: string) => {
+    if (!active) return;
     value = newValue;
     onsearch(newValue);
   });
