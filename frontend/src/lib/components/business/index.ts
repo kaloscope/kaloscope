@@ -19,7 +19,6 @@ export { default as GraphEditor } from './flow/GraphEditor.svelte';
 export { default as JobEditor } from './flow/JobEditor.svelte';
 
 export { default as SearchHit } from './indexer/SearchHit.svelte';
-export { default as FavoriteNotice } from './indexer/FavoriteNotice.svelte';
 export { searchFavorites, type SearchFavorites } from './indexer/favorites.svelte';
 export { default as Uploader } from './indexer/Uploader.svelte';
 

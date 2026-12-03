@@ -2,7 +2,7 @@
   import { goto } from '$app/navigation';
   import type { IndexerConfig, Resource, ViewMode } from '$lib/types';
   import { aspectRatio } from '$lib/utils/number';
-  import { ResourceFavorite, type SearchFavorites } from './favorites.svelte';
+  import { ResourceFavorite, syncUnknownFavorites, type SearchFavorites } from './favorites.svelte';
 
   type SearchHitProps = {
     indexerId?: string | number;
@@ -45,6 +45,7 @@
   import { _ } from '$lib/i18n';
   import { icons } from '$lib/icons';
   import { user } from '$lib/stores.svelte';
+  import { getAbortSignal } from 'svelte';
 
   let { indexerId, indexerConfig, mode, rsrc, favorites, coverRatio, searchButton }: SearchHitProps = $props();
   let detailsConfig = $derived(indexerConfig.details);
@@ -54,41 +55,26 @@
 
   const favorite = $derived.by(() => {
     if (!indexerId || !rsrc.id || !detailsConfig) return;
-    if (favorites) return favorites.entries.get(String(rsrc.id));
+    if (favorites) return favorites.get(String(rsrc.id));
     if (typeof rsrc.favorite === 'boolean') return ResourceFavorite.for(indexerId, rsrc.id, rsrc.favorite);
   });
+  // dashboard results can supply their own initial favorite state
+  $effect(() => {
+    if (favorites || !favorite) return;
+    if (favorite.saved === null) return syncUnknownFavorites(favorite.indexerId, [favorite], getAbortSignal());
+    if (rsrc.favorite !== favorite.saved) rsrc.favorite = favorite.saved;
+  });
   const favoriteAction: Action = $derived.by(() => {
-    if (!favorite) return { condition: false };
-    const { saved, busy } = favorite;
-    let icon = saved ? icons.starFilled : icons.star;
-    let label = saved ? 'action.unfavorite' : 'action.favorite';
-    if (saved === null) {
-      icon = icons.questionCircle;
-      label = busy ? 'status.favorite_loading' : 'action.retry_favorite_status';
-    }
+    const entry = favorite;
+    if (!entry || entry.saved === null) return { condition: false };
     return {
-      icon,
-      text: $_(label),
-      class: saved ? '[&_iconify-icon]:text-yellow-500' : '',
-      disabled: busy,
-      loading: busy,
-      onclick: toggleFavorite
+      icon: entry.saved ? icons.starFilled : icons.star,
+      text: $_(entry.saved ? 'action.unfavorite' : 'action.favorite'),
+      class: entry.saved ? '[&_iconify-icon]:text-yellow-500' : '',
+      disabled: entry.busy,
+      onclick: () => entry.toggle(rsrc, href ?? null)
     };
   });
-
-  /**
-   * Update the selected search result and retain confirmed changes on dashboard resources.
-   *
-   * @returns A promise that settles after the favorite status is checked.
-   */
-  async function toggleFavorite(): Promise<void> {
-    const entry = favorite;
-    if (!entry || entry.busy) return;
-    const resource = rsrc;
-    const onDashboard = !favorites;
-    await entry.toggle(resource, href ?? null);
-    if (onDashboard && entry.saved !== null) resource.favorite = entry.saved;
-  }
 
   /**
    * Navigate to the details page for a click elsewhere in the table cell.
@@ -201,7 +187,7 @@
       <div
         class="absolute top-0 right-0 z-1 flex gap-1.5 p-1.5 opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 {transClass}"
       >
-        {#if favorite}
+        {#if favoriteAction.condition !== false}
           <Button {...favoriteAction} class="{favoriteAction.class} {btnClass}" />
         {/if}
         {#if rsrc.link && user.current?.role === 'admin'}
