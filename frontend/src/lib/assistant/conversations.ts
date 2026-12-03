@@ -1,6 +1,7 @@
 import { api } from '$lib/api';
 import { createLoading } from '$lib/helpers';
 import { persisted, user } from '$lib/stores.svelte';
+import { recordOf } from '$lib/utils/preferences';
 import type {
   AIModelSelection,
   AssistantConversation,
@@ -121,7 +122,13 @@ export const assistantRestoring = derived(
     ((!state.historyLoaded && state.conversationsLoading) || state.historyLoading)
 );
 
-const selectedConversations = persisted<Record<number, number | null>>('assistant-conversations');
+const selectedConversations = persisted(
+  'assistant-conversations',
+  recordOf(
+    (id, account): id is number | null =>
+      /^[1-9]\d*$/.test(account) && (id === null || (typeof id === 'number' && Number.isSafeInteger(id) && id > 0))
+  )
+);
 
 let modelRequest: AbortController | null = null;
 let historyRequest: AbortController | null = null;

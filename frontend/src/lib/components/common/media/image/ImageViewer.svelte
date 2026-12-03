@@ -1,5 +1,6 @@
 <script lang="ts" module>
   import { persisted } from '$lib/stores.svelte';
+  import { settingsWithDefaults } from '$lib/utils/preferences';
   import type { Chapter } from '$lib/types';
   import { matchChapterId } from '$lib/utils/chapter';
   import type { ReaderColors } from '../ReaderFrame.svelte';
@@ -74,18 +75,19 @@
     sortDesc: boolean;
   };
 
-  const settings = persisted<ImageViewerSettings>('image-viewer', {
-    readMode: 'scroll',
-    zoomMode: 'auto',
-    pageDirection: 'right',
-    sortDesc: false
-  });
-
   const ZOOM_MODES: Record<ZoomMode, { class: string }> = {
     auto: { class: 'max-h-full max-w-full object-contain mx-auto' },
     width: { class: 'w-full h-auto' },
     height: { class: 'h-full w-auto max-w-none mx-auto' }
   };
+
+  const settings = persisted(
+    'image-viewer',
+    settingsWithDefaults<ImageViewerSettings>(
+      { readMode: 'scroll', zoomMode: 'auto', pageDirection: 'right', sortDesc: false },
+      { readMode: ['scroll', 'paged'], zoomMode: Object.keys(ZOOM_MODES), pageDirection: ['right', 'left', 'bottom'] }
+    )
+  );
 </script>
 
 <script lang="ts">

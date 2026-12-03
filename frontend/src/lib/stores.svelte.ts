@@ -5,6 +5,7 @@ import type { DataView } from '$lib/components';
 import type { ScrollPosition, Signpost, User } from '$lib/types';
 import type { IconifyIcon } from 'iconify-icon';
 import { compactRecord } from '$lib/utils/object';
+import { readPreference, recordOf } from '$lib/utils/preferences';
 import { normalizePathname } from '$lib/utils/url';
 import { tick, untrack } from 'svelte';
 
@@ -13,18 +14,20 @@ import { tick, untrack } from 'svelte';
  */
 export type Shared<T> = { current: T };
 
+const routeMap = recordOf((value) => typeof value === 'string');
+
 // define all the shared states here
 export const user = shared<User | null>(null);
-export const token = persisted<string>('token');
+export const token = persisted('token', (value) => (typeof value === 'string' && value ? value : null));
 export const freeze = shared<boolean>(false);
 export const signposts = sharedRaw<Signpost[]>([]);
 // icons of the current page's menu route and top-level section, shown by empty placeholders
 export const menuIcon = sharedRaw<IconifyIcon | null>(null);
 export const navIcon = sharedRaw<IconifyIcon | null>(null);
 export const positions = sharedRaw<Record<string, ScrollPosition>>({});
-export const urlparams = persisted<Record<string, string>>('urlparams');
-export const histories = persisted<Record<string, string>>('histories');
-export const subroutes = persisted<Record<string, string>>('subroutes');
+export const urlparams = persisted('urlparams', routeMap);
+export const histories = persisted('histories', routeMap);
+export const subroutes = persisted('subroutes', routeMap);
 
 /**
  * Create a shared state whose nested properties are reactive as well.
@@ -65,37 +68,41 @@ function sharedRaw<T>(value: T): Shared<T> {
 }
 
 /**
- * Create a shared state that persists to localStorage.
+ * Create a shared state that persists to `localStorage`.
  *
  * Nested changes are persisted as well, and changes made by other windows update the state.
  *
- * @param key - LocalStorage key.
- * @param value - Initial value used when nothing is stored.
+ * @param key - Storage key.
+ * @param restore - Decodes saved values and supplies the default for a missing key.
  * @returns A reactive value that can be replaced, mutated, or bound through `current`.
  */
-export function persisted<T>(key: string, value: T | null = null): Shared<T | null> {
-  const initial = browser && localStorage.getItem(key);
-  let state = $state<T | null>(initial ? JSON.parse(initial) : value);
+export function persisted<T>(key: string, restore: (input: unknown) => T): Shared<T> {
+  const initial = browser ? readPreference(localStorage, key, restore) : restore(null);
+  let state = $state(initial);
 
   if (browser) {
-    // update localStorage when the state or any of its nested properties changes
+    let previous = JSON.stringify(initial);
     $effect.root(() => {
       $effect(() => {
-        const snapshot = $state.snapshot(state);
-        if (snapshot !== null && snapshot !== undefined) {
-          localStorage.setItem(key, JSON.stringify(snapshot));
-        } else {
+        const serialized = JSON.stringify($state.snapshot(state));
+        if (serialized === previous) return;
+        if (state === null) {
           localStorage.removeItem(key);
+        } else {
+          localStorage.setItem(key, serialized);
         }
+        previous = serialized;
       });
     });
 
-    // update the state when localStorage changes
-    // only triggered when a window other than itself makes the changes
     window.addEventListener('storage', (event) => {
-      if (event.key === key) {
-        state = event.newValue ? JSON.parse(event.newValue) : null;
-      }
+      if (event.storageArea !== localStorage || (event.key !== key && event.key !== null)) return;
+      // a receiver can still see an older value while the other tab is writing
+      const current = readPreference(localStorage, key, restore, { repair: false });
+      const serialized = JSON.stringify(current);
+      if (serialized === previous) return;
+      previous = serialized;
+      state = current;
     });
   }
 
@@ -103,7 +110,7 @@ export function persisted<T>(key: string, value: T | null = null): Shared<T | nu
     get current() {
       return state;
     },
-    set current(newValue: T | null) {
+    set current(newValue: T) {
       state = newValue;
     }
   };
