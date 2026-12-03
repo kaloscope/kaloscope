@@ -1,7 +1,18 @@
 <script lang="ts">
   import { registerAssistantContext } from '$lib/assistant/context';
   import { api } from '$lib/api';
-  import { Container, DataView, Empty, HCell, Paginator, Search, SearchHit, markFavorites } from '$lib/components';
+  import {
+    Container,
+    DataView,
+    Empty,
+    FavoriteNotice,
+    HCell,
+    Paginator,
+    Search,
+    SearchHit,
+    searchFavorites,
+    type SearchFavorites
+  } from '$lib/components';
   import { _ } from '$lib/i18n';
   import { icons } from '$lib/icons';
   import { restorePosition, user } from '$lib/stores.svelte';
@@ -34,6 +45,7 @@
     keyword: string;
     loading: boolean | null;
     resources: Resource[];
+    favorites?: SearchFavorites;
     coverRatio: string;
     total: number | null;
     pageNum: number;
@@ -140,13 +152,13 @@
       if (signal.aborted) return;
       if (!results?.items) {
         tab.resources = [];
+        tab.favorites = undefined;
         tab.total = null;
         return;
       }
-      const resources = await markFavorites(id, results.items, signal);
-      if (signal.aborted) return;
-      tab.resources = resources;
-      tab.total = results.total ?? resources.length;
+      tab.resources = results.items;
+      tab.favorites = tab.config.details ? searchFavorites(id, results.items, signal) : undefined;
+      tab.total = results.total ?? results.items.length;
       tab.simpleMode = results.total == null;
       if (name === undefined && activeId === id) {
         query.tab_id = id;
@@ -158,12 +170,12 @@
       console.error(error);
       if (tabs[id]) {
         tabs[id].resources = [];
+        tabs[id].favorites = undefined;
         tabs[id].total = null;
       }
     } finally {
       window.clearTimeout(loadingTimer);
       if (!signal.aborted) {
-        delete requests[id];
         if (tabs[id]) tabs[id].loading = null;
         else if (activeId === id) activeId = Object.keys(tabs)[0] ?? null;
         if (restored && activeId === id) restorePosition(window);
@@ -248,6 +260,7 @@
           {/if}
         </label>
         <div class="tab-content mt-2">
+          <FavoriteNotice favorites={tab.favorites} />
           <DataView loading={tab.loading} data={tab.resources}>
             {#snippet header()}
               <HCell width="100%" />
@@ -259,6 +272,7 @@
                 {rsrc}
                 indexerId={tab.id}
                 indexerConfig={tab.config}
+                favorites={tab.favorites}
                 coverRatio={tab.coverRatio}
               />
             {/snippet}
