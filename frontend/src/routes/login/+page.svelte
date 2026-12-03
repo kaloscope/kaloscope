@@ -8,8 +8,9 @@
   import { _, headTitle } from '$lib/i18n';
   import { icons } from '$lib/icons';
   import { token, user } from '$lib/stores.svelte';
-  import type { Resp, Token } from '$lib/types';
-  import { onMount } from 'svelte';
+  import type { BaseResp, Resp, Token } from '$lib/types';
+  import { isHTTPError, isNetworkError, isTimeoutError } from 'ky';
+  import { onDestroy, onMount } from 'svelte';
 
   // the loading state and form schema
   const loading = createLoading();
@@ -19,25 +20,57 @@
   }));
 
   let usernameValue = $state('');
+  let loginError = $state('');
+  const requests = new AbortController();
+  const { signal } = requests;
+  onDestroy(() => requests.abort());
 
   /**
-   * Login user with given data and redirect to home page.
+   * Submit the credentials once and keep the form available if signing in fails.
    *
    * @param data - Login form data.
+   * @returns A promise that settles after the sign-in response is handled.
    */
-  function login(data: FormData) {
+  async function login(data: FormData): Promise<void> {
+    if ($loading !== null) return;
+    loginError = '';
     loading.start();
-    api
-      .post('auth/login', { body: data })
-      .json<Resp<Token>>()
-      .then(({ data }) => {
-        token.current = data.token;
-        user.current = data.user;
-        goto('/');
-      })
-      .finally(() => {
-        loading.end();
-      });
+    try {
+      const { data: session } = await api
+        .post('auth/login', { body: data, signal, retry: 0, context: { loginForm: true, silentErrors: true } })
+        .json<Resp<Token>>();
+      if (signal.aborted) return;
+      token.current = session.token;
+      user.current = session.user;
+      void goto('/');
+    } catch (error) {
+      if (signal.aborted) return;
+      loginError = 'app.login_unavailable';
+      if (isNetworkError(error) || isTimeoutError(error)) {
+        loginError = 'app.login_connection_failed';
+      } else if (
+        isHTTPError(error) &&
+        ((error.data as BaseResp | undefined)?.message === 'login_failed' || error.response.status === 401)
+      ) {
+        loginError = 'app.login_credentials_invalid';
+      }
+    } finally {
+      loading.end();
+    }
+  }
+
+  /**
+   * Check whether this installation needs its first account.
+   *
+   * @returns A promise that settles after the account count has been checked.
+   */
+  async function checkSetup(): Promise<void> {
+    try {
+      const { data } = await api.get('user/count', { signal, context: { silentErrors: true } }).json<Resp<number>>();
+      if (!signal.aborted && data === 0) void goto('/setup');
+    } catch {
+      if (!signal.aborted) window.addEventListener('online', checkSetup, { once: true, signal });
+    }
   }
 
   onMount(async () => {
@@ -56,8 +89,7 @@
     }
 
     // check if there are any users, if not redirect to setup page
-    const { data } = await api.get('user/count').json<Resp<number>>();
-    if (!data) goto('/setup');
+    await checkSetup();
   });
 </script>
 
@@ -78,6 +110,7 @@
         <form
           method="post"
           class="p-6 sm:p-7"
+          oninput={() => (loginError = '')}
           use:enhance={({ formData, cancel }) => {
             cancel();
             login(formData);
@@ -94,6 +127,9 @@
               <iconify-icon icon={icons.key}></iconify-icon>
               <input class="grow" {...schema.password} />
             </label>
+            {#if loginError}
+              <p role="alert" class="text-sm text-error">{$_(loginError)}</p>
+            {/if}
             <button type="submit" class="btn mt-6 h-11 rounded-full shadow-sm btn-primary" disabled={$loading !== null}>
               {$_('app.login')}
               {#if $loading}
