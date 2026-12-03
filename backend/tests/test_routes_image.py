@@ -2,6 +2,7 @@
 
 import asyncio
 import gzip
+import zlib
 from base64 import b64decode
 from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
@@ -27,6 +28,7 @@ PNG = b64decode(
     "//8/AAX+Av4N70a4AAAAAElFTkSuQmCC"
 )
 GIF = b64decode("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")
+SVG = b'<svg xmlns="http://www.w3.org/2000/svg"><desc>' + b"x" * 1024 + b"</desc></svg>"
 
 
 @pytest.fixture(autouse=True)
@@ -288,21 +290,98 @@ def test_store_disconnect(images):
     asyncio.run(run())
 
 
-def test_store_encoded(images):
-    packed = gzip.compress(PNG)
+@pytest.mark.parametrize(
+    ("name", "media_type", "payload", "encoding"),
+    [
+        ("a.png", "image/png", PNG, "gzip"),
+        ("a.svg", "image/svg+xml", SVG, "gzip"),
+        ("a.svg", "image/svg+xml", SVG, "GZip, Deflate"),
+    ],
+)
+def test_store_encoded(images, name, media_type, payload, encoding):
+    url = f"https://example.test/covers/{name}"
+    packed = gzip.compress(payload)
+    if encoding == "GZip, Deflate":
+        packed = zlib.compress(packed)
+    headers = {
+        "Content-Type": media_type,
+        "Cache-Control": "max-age=3600",
+        "Last-Modified": "Wed, 02 Dec 2026 12:00:00 GMT",
+    }
 
     def compressed(_):
         return httpx.Response(
             200,
-            headers={"Content-Encoding": "gzip", "Content-Length": str(len(packed))},
+            headers={
+                **headers,
+                "Content-Encoding": encoding,
+                "Content-Length": str(len(packed)),
+                "ETag": '"encoded"',
+                "Accept-Ranges": "bytes",
+            },
             stream=httpx.ByteStream(packed),
         )
 
     async def run():
-        assert (await proxy(compressed, url=URL, store=True))[1] == PNG
-        assert (await proxy(offline, url=URL))[1] == PNG
+        response, received = await proxy(compressed, url=url, store=True)
+
+        assert response.status == 200
+        assert (
+            received == (images / "example.test/covers" / name).read_bytes() == payload
+        )
+        assert "Content-Length" not in response.headers
+        assert "Content-Encoding" not in response.headers
+        assert "ETag" not in response.headers
+        assert "Accept-Ranges" not in response.headers
+        assert all(response.headers[name] == value for name, value in headers.items())
+        assert (await proxy(offline, url=url))[1] == payload
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("status", "store", "encoding"),
+    [
+        (200, True, None),
+        (200, True, "identity"),
+        (200, False, "gzip"),
+        (206, True, "gzip"),
+        (200, True, "unknown, gzip"),
+    ],
+)
+def test_unmodified_representation(images, status, store, encoding):
+    packed = gzip.compress(PNG) if encoding and "gzip" in encoding else PNG
+    body = packed[:8] if status == 206 else packed
+    headers = {
+        "Content-Type": "image/png",
+        "Content-Length": str(len(body)),
+        "ETag": '"original"',
+        "Accept-Ranges": "bytes",
+    }
+    if encoding:
+        headers["Content-Encoding"] = encoding
+    if status == 206:
+        headers["Content-Range"] = f"bytes 0-7/{len(packed)}"
+    upstream_response = httpx.Response(
+        status, headers=headers, stream=httpx.ByteStream(body)
+    )
+
+    response, received = asyncio.run(
+        proxy(
+            lambda _: upstream_response,
+            url=URL,
+            store=store,
+            headers={"Range": "bytes=0-7"} if status == 206 else None,
+        )
+    )
+
+    assert (response.status, received) == (status, body)
+    assert all(response.headers[name] == value for name, value in headers.items())
+    path = images / "example.test/covers/a.png"
+    if store and encoding in (None, "identity"):
+        assert path.read_bytes() == PNG
+    else:
+        assert not path.exists()
 
 
 @pytest.mark.parametrize("directive", ["no-cache", "public, MAX-AGE=0"])
