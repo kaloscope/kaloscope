@@ -467,6 +467,10 @@
       "cleanup_failed": "Remote cleanup failed"
     },
     "delete_local": "Also delete the local files",
+    "delete_results": "Deletion results",
+    "delete_summary": "Deleted {0} of {1}",
+    "delete_failed": "Deletion failed. {0}",
+    "retry_failed": "Retry {0, plural, one {# failed task} other {# failed tasks}}",
     "batch_delete_title": "Delete {0} Downloads",
     "transfer": {
       "title": "Transfer After Download",
@@ -1078,6 +1082,11 @@
     }
   },
   "alert": {
+    "download_action_accepted": "Accepted. Waiting for download sync.",
+    "action_unavailable": "This action is unavailable in the current task state.",
+    "downloader_rejected": "The downloader rejected the request.",
+    "downloader_unreachable": "Could not connect to the downloader.",
+    "outcome_unknown": "Result unconfirmed. Check the task in the downloader.",
     "internal_server_error": "Internal server error",
     "unauthorized": "Authentication failed",
     "bad_request": "Invalid request parameters",

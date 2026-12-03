@@ -608,7 +608,13 @@ class DownloadAdd(BaseModel, RequestFilesMixin):
         return None
 
 
-class DownloadDel(IDs):
+class DownloadTaskIDs(IDs):
+    """Request per-task outcomes even when submitting just one task."""
+
+    report: bool = False
+
+
+class DownloadDel(DownloadTaskIDs):
     local: bool = False
 
 
