@@ -26,6 +26,13 @@ from app.utils.proxy import (
 
 image = Blueprint("image")
 _IMAGE_PREFIX_BYTES = 512
+_DECODABLE_ENCODINGS = {"gzip", "deflate", "br", "zstd"}
+_ENCODED_REPRESENTATION_HEADERS = {
+    "content-encoding",
+    "content-length",
+    "etag",
+    "accept-ranges",
+}
 _SNIFF_IMAGE_TYPES = {
     "",
     "application/octet-stream",
@@ -218,10 +225,22 @@ async def proxy_remote_image(
                         or media_type in _SNIFF_IMAGE_TYPES
                     )
                 )
-                cache_path = store_path if full_image else None
-                # copy the response headers to the stream response
+                encodings = {
+                    coding.lower()
+                    for coding in r.headers.get_list(
+                        "content-encoding", split_commas=True
+                    )
+                }
+                encodings.discard("identity")
+                # `httpx` skips unknown codings, so only cache fully decodable images
+                cache_path = (
+                    store_path
+                    if full_image and encodings <= _DECODABLE_ENCODINGS
+                    else None
+                )
+                decoded = cache_path is not None and bool(encodings)
                 for header in PROXY_RESPONSE_HEADERS:
-                    if cache_path is not None and header == "content-encoding":
+                    if decoded and header in _ENCODED_REPRESENTATION_HEADERS:
                         continue
                     if value := r.headers.get(header):
                         stream.response.headers[header.title()] = value
