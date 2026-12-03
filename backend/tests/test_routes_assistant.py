@@ -4,6 +4,7 @@ import asyncio
 import json
 from collections.abc import Awaitable, Callable
 from datetime import timedelta
+from threading import Lock
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock
@@ -38,6 +39,7 @@ BODY = {
 def application():
     original_dumps = BaseHTTPResponse._dumps
     app = Sanic("assistant-route-test", configure_logging=False, dumps=dumps)
+    app.shared_ctx.session_updates_lock = Lock()
     try:
         yield app
     finally:

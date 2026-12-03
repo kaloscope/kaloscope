@@ -4,6 +4,7 @@ from sanic import Blueprint, HTTPResponse, Request, empty, json
 from sanic_ext import validate
 from tortoise import timezone
 
+from app.core.constants import SESSION_ID
 from app.core.exceptions import UnauthorizedException
 from app.core.middleware import SessionHolder
 from app.models.base import IDs
@@ -17,39 +18,41 @@ auth = Blueprint("auth", url_prefix="/auth")
 @auth.post("/login")
 @validate(form=UserLogin)
 async def login(request: Request, body: UserLogin) -> HTTPResponse:
-    """Log in a user and return a token.
+    """Create a browser session and return its token and user profile.
 
     Args:
         request: Incoming request with session and application context.
         body: Login credentials.
 
     Returns:
-        Response containing the requested data.
+        Login response whose session cookie is issued by the response middleware.
     """
     user = await UserService.login(body.username, body.password)
     token = uuid.uuid4().hex
     # store the user session in the shared context
     sessions = SessionHolder.get_sessions()
     sessions[token] = user
-    # set the user and token in the request context
     request.ctx.user = user
-    request.parsed_token = token
+    request.ctx.session_id = token
     return json({"token": token, "user": user.model_dump()})
 
 
 @auth.post("/logout")
 async def logout(request: Request) -> HTTPResponse:
-    """Log out the current user.
+    """Revoke the authenticated browser session and clear its cookie.
 
     Args:
         request: Incoming request with session and application context.
 
     Returns:
-        Empty response on success.
+        Empty response expiring the session cookie on its original path.
     """
-    sessions = SessionHolder.get_sessions()
-    remove(sessions, request.token)
-    return empty()
+    shared = request.app.shared_ctx
+    with shared.session_updates_lock:
+        shared.sessions.pop(request.ctx.session_id, None)
+    response = empty()
+    response.add_cookie(SESSION_ID, "", max_age=0, secure=False, httponly=True)
+    return response
 
 
 @auth.get("/current")

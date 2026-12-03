@@ -152,6 +152,7 @@ async def init_shared_ctx(app: Sanic):
     # shared online user sessions
     shared.sessions = sync_manager.dict()
     shared.sessions_lock = multiprocessing.Lock()
+    shared.session_updates_lock = multiprocessing.Lock()
     # shared objects for the HTTP client
     shared.cookies = sync_manager.dict()
     shared.cookies_lock = multiprocessing.RLock()

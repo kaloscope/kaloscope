@@ -3,6 +3,7 @@
 import asyncio
 from contextlib import asynccontextmanager
 from datetime import timedelta
+from threading import Lock
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -12,6 +13,7 @@ from sanic import Sanic
 from sanic.response.types import BaseHTTPResponse
 from tortoise import Tortoise, timezone
 
+from app.core import middleware
 from app.core.constants import MCP_PATH, SESSION_ID
 from app.core.exceptions import error_handler
 from app.core.middleware import SessionHolder, on_request, on_response
@@ -43,6 +45,7 @@ async def client(monkeypatch):
         FALLBACK_ERROR_FORMAT="json",
     )
     app.shared_ctx.sessions = {}
+    app.shared_ctx.session_updates_lock = Lock()
     app.ctx.lib_watcher = SimpleNamespace(is_scanning=lambda _: False)
     monkeypatch.setattr(
         SessionHolder, "get_sessions", staticmethod(lambda: app.shared_ctx.sessions)
@@ -242,6 +245,45 @@ def test_session_independence(monkeypatch):
             stored = await MCPAccessToken.get(id=issued["id"])
             assert stored.expires_at.isoformat() == issued["expires_at"]
             assert stored.last_used_at is not None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("stage", ["role_check", "profile_read"])
+def test_logout_during_request(monkeypatch, stage):
+    async def run():
+        async with client(monkeypatch) as (http, app):
+            profile = "/_api/auth/current"
+            signed_in = await http.get(
+                profile, headers={"Authorization": "Bearer admin"}
+            )
+            assert signed_in.cookies[SESSION_ID] == "admin"
+            if stage == "role_check":
+                target, method = middleware, "require_browser_admin"
+                path, expected_status = f"{MCP_PATH}/token/list", 401
+            else:
+                target, method = User, "get_or_none"
+                path, expected_status = profile, 200
+            original = getattr(target, method)
+            started, resume = asyncio.Event(), asyncio.Event()
+
+            async def delayed(*args, **kwargs):
+                started.set()
+                await resume.wait()
+                return await original(*args, **kwargs)
+
+            monkeypatch.setattr(target, method, delayed)
+            async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+                pending = group.create_task(http.get(path))
+                await started.wait()
+                logged_out = await http.post("/_api/auth/logout")
+                resume.set()
+
+            assert logged_out.status_code == 204
+            assert pending.result().status_code == expected_status
+            assert "set-cookie" not in pending.result().headers
+            assert "admin" not in app.shared_ctx.sessions
+            assert SESSION_ID not in http.cookies
 
     asyncio.run(run())
 

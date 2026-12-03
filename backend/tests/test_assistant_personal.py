@@ -11,7 +11,6 @@ from app.core.exceptions import (
     KaloscopeException,
     NotFoundException,
 )
-from app.core.middleware import SessionHolder
 from app.models.assistant import AssistantToolCall, ConversationCreate, WebSearchContext
 from app.models.flow import FlowGraph
 from app.models.mcp import MCPAccessTokenCreate, MCPTokenScope
@@ -19,6 +18,7 @@ from app.models.media import MediaItem, MediaLib
 from app.models.user import DisplayPreference, Permissions
 from app.services.assistant_sessions import AssistantSessionService as Sessions
 from app.services.mcp import MCPAccessTokenService
+from app.services.user import UserService
 from app.utils.json import dumps
 from tests.test_assistant_persistence import MODEL, database, request
 from tests.test_mcp import application, call
@@ -42,7 +42,7 @@ def test_personal_settings(monkeypatch):
     async def run():
         async with application() as app:
             monkeypatch.setattr(
-                SessionHolder, "get_sessions", lambda: app.shared_ctx.sessions
+                UserService, "shared_ctx", classmethod(lambda cls: app.shared_ctx)
             )
             admin = app.shared_ctx.sessions["admin"]
             token = (

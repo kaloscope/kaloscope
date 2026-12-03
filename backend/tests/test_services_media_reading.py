@@ -1100,6 +1100,7 @@ async def _client(user: UserInfo) -> AsyncGenerator[httpx.AsyncClient]:
     app.config.AUTH_EXCLUDE_PATHS = []
     app.config.TOKEN_EXPIRATION_HOURS = 1
     app.shared_ctx.sessions = {"test-token": user}
+    app.shared_ctx.session_updates_lock = threading.Lock()
     app.blueprint(media_blueprint, url_prefix="/_api/media")
     app.register_middleware(on_request, "request")
     app.register_middleware(on_response, "response")
