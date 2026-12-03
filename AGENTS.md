@@ -285,3 +285,33 @@ when new changes, failures, or unresolved concerns justify it.
   `test`. Add a body only when the change needs an explanation of motivation or impact.
 - Pull requests target `main` by default and cover one coherent change. Describe the resulting behavior, related issues,
   and verification commands; include screenshots for UI changes.
+
+### GitHub release notes
+
+Use the version tag (`vX.Y.Z`) as the release title. Apply this layout to the draft created by
+`.github/workflows/release.yml`. [Published example for v1.2.2](https://github.com/kaloscope/kaloscope/releases/tag/v1.2.2)
+
+```markdown
+## 升级说明
+
+### 功能或接口名称
+
+说明升级前后的行为、对用户的影响，以及需要采取的操作。
+
+## 其他改进
+
+- 描述一项用户可见的改进。[相关 PR](https://github.com/kaloscope/kaloscope/pull/NUMBER)
+
+## Upgrade notes in English
+
+- **Feature or API name.** Describe the same upgrade impact, action and compatibility details in English.
+
+[完整变更 / Full changelog](https://github.com/kaloscope/kaloscope/compare/PREVIOUS_TAG...CURRENT_TAG)
+```
+
+- Give each upgrade topic a Chinese subheading and a matching English bullet. A routine upgrade can use one sentence
+  in each language. Use `其他改进` for additional user-visible changes and link the relevant PRs when available.
+- For cache or stored-data changes, explain when rebuilding or migration happens and any recovery or cleanup steps.
+  For HTTP API changes, name the method and path, state the old and new status codes or response fields, and explain
+  what existing clients need to do. Use a table when different outcomes call for different actions.
+- In the final comparison link, use the previous release tag and the tag being published, including both `v` prefixes.
