@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import timedelta
+from threading import Lock
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock
@@ -79,6 +80,7 @@ async def application():
     app = Sanic("mcp-test", configure_logging=False, dumps=dumps)
     app.config.update(AUTH_EXCLUDE_PATHS=[], TOKEN_EXPIRATION_HOURS=120)
     app.shared_ctx.sessions = {}
+    app.shared_ctx.session_updates_lock = Lock()
     app.ctx.mcp_tokens = {}
     app.ctx.output_schemas = {}
     app.ctx.lib_watcher = SimpleNamespace(is_scanning=lambda _: False)

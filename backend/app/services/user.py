@@ -175,11 +175,23 @@ class UserService(BaseService[User], model=User):
             avatar_path = ""
         await User.filter(id=id).update(avatar=avatar_path)
         # update the online user's avatar
-        sessions = SessionHolder.get_sessions()
-        for token, login_user in entries(sessions, vfilter=lambda u: u.id == id):
-            login_user.avatar = avatar_path
-            sessions[token] = login_user
+        cls._update_sessions(id, avatar=avatar_path)
         return avatar_path
+
+    @classmethod
+    def _update_sessions(cls, user_id: int, **changes: Any) -> None:
+        """Apply profile changes to sessions that are still signed in.
+
+        Args:
+            user_id: Owner of the sessions to update.
+            **changes: Profile fields to replace on each matching session.
+        """
+        shared = cls.shared_ctx()
+        with shared.session_updates_lock:
+            for token, user in entries(
+                shared.sessions, vfilter=lambda u: u.id == user_id
+            ):
+                shared.sessions[token] = user.model_copy(update=changes)
 
     @classmethod
     @atomic()
@@ -212,10 +224,7 @@ class UserService(BaseService[User], model=User):
             preferences[pref.key] = pref.value
             await User.filter(id=id).update(preferences=preferences)
             # update the online user's preferences
-            sessions = SessionHolder.get_sessions()
-            for token, login_user in entries(sessions, vfilter=lambda u: u.id == id):
-                login_user.preferences = preferences
-                sessions[token] = login_user
+            cls._update_sessions(id, preferences=preferences)
 
     @classmethod
     async def display_preferences(

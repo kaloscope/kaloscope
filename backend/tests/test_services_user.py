@@ -5,6 +5,8 @@ import sqlite3
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, closing
 from datetime import UTC, datetime, timedelta
+from http.cookies import SimpleCookie
+from threading import Lock
 from uuid import uuid4
 
 import httpx
@@ -14,6 +16,7 @@ from sanic import Sanic
 from sanic.response import BaseHTTPResponse
 from tortoise import connections, timezone
 
+from app.core.constants import SESSION_ID
 from app.core.exceptions import KaloscopeException, error_handler
 from app.core.middleware import SessionHolder, on_request, on_response
 from app.models.user import (
@@ -52,7 +55,11 @@ async def _client(
     app.config.AUTH_EXCLUDE_PATHS = ["/auth/login", "/user/count", "/user/create_admin"]
     app.config.TOKEN_EXPIRATION_HOURS = 1
     app.shared_ctx.sessions = {}
+    app.shared_ctx.session_updates_lock = Lock()
     monkeypatch.setattr(UserService, "app_config", classmethod(lambda cls: app.config))
+    monkeypatch.setattr(
+        UserService, "shared_ctx", classmethod(lambda cls: app.shared_ctx)
+    )
     monkeypatch.setattr(
         SessionHolder, "get_sessions", staticmethod(lambda: app.shared_ctx.sessions)
     )
@@ -418,6 +425,50 @@ def test_delete_requires_admin(monkeypatch, caller):
 
             assert response.status_code == (401 if caller == "anonymous" else 403)
             assert await User.exists(id=target.id)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("credentials", ["cookie", "header", "both", "different"])
+def test_logout_session(monkeypatch, credentials):
+    async def run():
+        async with memory_db(), _client(monkeypatch) as (browser, app):
+            await User.create(
+                username="Reader", password=encrypt("sample-pass"), role=UserRole.USER
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url=browser.base_url
+            ) as other:
+                for device in (browser, other):
+                    login = await device.post(
+                        "/_api/auth/login",
+                        data={"username": "Reader", "password": "sample-pass"},
+                    )
+                    assert device.cookies[SESSION_ID] == login.json()["data"]["token"]
+
+                current = browser.cookies[SESSION_ID]
+                remaining = other.cookies[SESSION_ID]
+                headers = {}
+                if credentials != "cookie":
+                    headers["Authorization"] = f"Bearer {current}"
+                if credentials == "header":
+                    browser.cookies.clear()
+                elif credentials == "different":
+                    browser.cookies.update(other.cookies)
+
+                response = await browser.post("/_api/auth/logout", headers=headers)
+
+                assert response.status_code == 204
+                assert set(app.shared_ctx.sessions) == {remaining}
+                (cookie_header,) = response.headers.get_list("set-cookie")
+                cleared = SimpleCookie(cookie_header)[SESSION_ID]
+                assert cleared.value == "" and cleared["max-age"] == "0"
+                assert cleared["path"] == "/" and not cleared["secure"]
+                assert SESSION_ID not in browser.cookies
+                assert (await browser.get("/_api/auth/current")).status_code == 401
+                profile = await other.get("/_api/auth/current")
+                assert profile.json()["data"]["username"] == "Reader"
+                assert profile.cookies[SESSION_ID] == remaining
 
     asyncio.run(run())
 
