@@ -13,6 +13,7 @@ from tortoise.contrib.pydantic.creator import (
 from tortoise.expressions import Q
 from tortoise.fields import DatetimeField, IntField
 from tortoise.models import Model
+from tortoise.query_utils import Prefetch
 from tortoise.queryset import QuerySet, UpdateQuery
 
 
@@ -148,6 +149,7 @@ class TortoiseModel(Model):
         page_size: int = 10,
         ordering: str | None = None,
         annotations: dict[str, Any] | None = None,
+        prefetch: tuple[str | Prefetch, ...] = (),
         **kwargs: Any,
     ) -> Page[Self]:
         """Generate a paginated list with the filter applied.
@@ -158,6 +160,7 @@ class TortoiseModel(Model):
             ordering: Ordering. Defaults to None.
             annotations: Annotations to apply to the database query. `None` adds no
                 computed query fields.
+            prefetch: Relations to load in batches for the returned page.
             *args: Positional database filters.
             **kwargs: Field lookup filters.
 
@@ -169,6 +172,8 @@ class TortoiseModel(Model):
             queryset = queryset.annotate(**annotations)
         if ordering:
             queryset = queryset.order_by(ordering)
+        if prefetch:
+            queryset = queryset.prefetch_related(*prefetch)
         # return all if page_num is 0
         if page_num == 0:
             items = await queryset

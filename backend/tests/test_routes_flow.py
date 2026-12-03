@@ -119,6 +119,7 @@ def upload(user, path, archive):
     ("handler", "arguments"),
     [
         (routes.list_graphs, {}),
+        (routes.list_search_indexers, {}),
         (routes.get_graph_details, {"id": 1}),
         (routes.get_graph_logs, {"id": 1}),
         (routes.get_node_schemas, {}),
@@ -138,6 +139,66 @@ def upload(user, path, archive):
 def test_missing_session(handler, arguments):
     with pytest.raises(UnauthorizedException):
         asyncio.run(handler(request(), **arguments))
+
+
+def test_search_navigation():
+    async def run():
+        async with memory_db():
+            reader = await User.create(
+                username="reader", password="unused", role="user"
+            )
+            admin = await User.create(username="admin", password="unused", role="admin")
+            for name, state, category, schema, granted in (
+                ("Zulu", "modified", "indexer", "search_start", True),
+                ("Alpha", "published", "indexer", "search_start", True),
+                ("Private", "published", "indexer", "search_start", False),
+                ("Draft", "draft", "indexer", "search_start", True),
+                ("Board", "published", "indexer", "board_start", True),
+                ("Schedule", "published", "schedule", "search_start", True),
+            ):
+                graph = await FlowGraph.create(
+                    name=name,
+                    state=state,
+                    category=category,
+                    icon=f"/{name}.svg",
+                    definition={
+                        "nodes": [
+                            {
+                                "data": {
+                                    "$schema": schema,
+                                    "config": "only_preview: true",
+                                }
+                            }
+                        ]
+                    },
+                    draft={"nodes": [{"data": {"$schema": "search_start"}}]},
+                )
+                if granted:
+                    await UserPermission.create(
+                        user=reader, rel_type=PermType.INDEXER, rel_id=graph.id
+                    )
+
+            async def menu(account):
+                return response_json(
+                    await call_route(
+                        routes.list_search_indexers,
+                        request(account, "/_api/flow/indexer/list"),
+                    )
+                )
+
+            items = await menu(reader)
+            assert [item["name"] for item in items] == ["Alpha", "Zulu"]
+            assert all(set(item) == {"id", "name", "icon"} for item in items)
+            assert items[0]["icon"] == "/Alpha.svg"
+            assert [item["name"] for item in await menu(admin)] == [
+                "Alpha",
+                "Private",
+                "Zulu",
+            ]
+            await UserPermission.filter(user=reader).delete()
+            assert await menu(reader) == []
+
+    asyncio.run(run())
 
 
 def test_visibility():

@@ -202,6 +202,21 @@ async def list_graphs(request: Request, query: GraphQuery) -> HTTPResponse:
     return json(await FlowGraphService.list_graphs(query, request.ctx.user))
 
 
+@flow.get("/indexer/list")
+@authorize()
+async def list_search_indexers(request: Request) -> HTTPResponse:
+    """List the indexer links shown in search navigation.
+
+    Args:
+        request: Incoming request with the authenticated account's permissions.
+
+    Returns:
+        Searchable indexer IDs, names and icons in display order.
+    """
+    indexers = FlowGraphService.search_indexers(request.ctx.user)
+    return json(await indexers.order_by("name").values("id", "name", "icon"))
+
+
 @flow.post("/graph/upsert")
 @authorize(role=UserRole.ADMIN)
 @validate(form=GraphBasics)

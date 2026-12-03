@@ -2748,17 +2748,7 @@ class DownloadPlanService(BaseService[DownloadPlan], model=DownloadPlan):
         Returns:
             Searchable workflow IDs, display names and supported filters.
         """
-        query = FlowGraph.filter(
-            category=GraphCategory.INDEXER, state__not=GraphState.DRAFT
-        )
-        if user.role != UserRole.ADMIN:
-            query = query.filter(id__in=user.perms.indexer_ids if user.perms else [])
-        query = query.annotate(
-            searchable=RawSQL(
-                """EXISTS (SELECT 1 FROM json_each(definition, '$.nodes') n
-               WHERE json_extract(n.value, '$.data."$schema"') = 'search_start')"""
-            )
-        ).filter(searchable=1)
+        query = FlowGraphService.search_indexers(user)
         total = await query.count()
         items = []
         for graph in (
