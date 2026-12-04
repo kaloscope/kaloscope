@@ -41,11 +41,23 @@
 </script>
 
 <script lang="ts">
-  import { Badge, Button, Cell, Image, Rating, Ranking, Uploader, downloadPrompt, type Action } from '$lib/components';
+  import {
+    Badge,
+    Button,
+    Cell,
+    Image,
+    Rating,
+    Ranking,
+    Uploader,
+    getDownloadPrompt,
+    type Action
+  } from '$lib/components';
   import { _ } from '$lib/i18n';
   import { icons } from '$lib/icons';
   import { user } from '$lib/stores.svelte';
   import { getAbortSignal } from 'svelte';
+
+  const downloadPrompt = getDownloadPrompt();
 
   let { indexerId, indexerConfig, mode, rsrc, favorites, coverRatio, searchButton }: SearchHitProps = $props();
   let detailsConfig = $derived(indexerConfig.details);

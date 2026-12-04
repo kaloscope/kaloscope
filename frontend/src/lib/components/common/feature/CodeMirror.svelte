@@ -3,10 +3,6 @@
   import type { Resp } from '$lib/types';
   import type { Language, LanguageSupport } from '@codemirror/language';
   import { Annotation, Transaction, type Extension } from '@codemirror/state';
-  import babel from 'prettier/plugins/babel';
-  import estree from 'prettier/plugins/estree';
-  import yaml from 'prettier/plugins/yaml';
-  import * as prettier from 'prettier/standalone';
 
   export type CodeMirrorProps = Partial<{
     /** A language object manages parsing and per-language metadata. */
@@ -107,46 +103,46 @@
    * @param language - Language of the document.
    * @param tabSize - Number of spaces per tab.
    * @param lineLength - Maximum length of a line.
+   * @returns A promise that settles after formatting the current document.
    */
   async function format(view: EditorView, language: string, tabSize: number, lineLength: number) {
     try {
-      const source = view.state.doc.toString();
+      const document = view.state.doc;
+      const source = document.toString();
       let formatted: string | null = null;
-      switch (language.toLowerCase()) {
+      const syntax = language.toLowerCase();
+      switch (syntax) {
         case 'json':
           // format JSON using the built-in function
           formatted = JSON.stringify(JSON.parse(source), null, tabSize);
           break;
         case 'jsonc':
-          // format JSON with Comments using Prettier
-          // https://prettier.io/docs/en/options
+        case 'javascript': {
+          const [prettier, babel, estree] = await Promise.all([
+            import('prettier/standalone'),
+            import('prettier/plugins/babel'),
+            import('prettier/plugins/estree')
+          ]);
           formatted = await prettier.format(source, {
-            parser: 'jsonc',
+            parser: syntax === 'jsonc' ? 'jsonc' : 'babel',
             tabWidth: tabSize,
             printWidth: lineLength,
-            trailingComma: 'none',
-            plugins: [babel, estree]
+            ...(syntax === 'jsonc' && { trailingComma: 'none' }),
+            plugins: [babel.default, estree.default]
           });
           break;
-        case 'yaml':
-          // format YAML using Prettier
+        }
+        case 'yaml': {
+          const [prettier, yaml] = await Promise.all([import('prettier/standalone'), import('prettier/plugins/yaml')]);
           formatted = await prettier.format(source, {
             parser: 'yaml',
             tabWidth: tabSize,
             printWidth: lineLength,
             singleQuote: true,
-            plugins: [yaml]
+            plugins: [yaml.default]
           });
           break;
-        case 'javascript':
-          // format JavaScript using Prettier
-          formatted = await prettier.format(source, {
-            parser: 'babel',
-            tabWidth: tabSize,
-            printWidth: lineLength,
-            plugins: [babel, estree]
-          });
-          break;
+        }
         case 'python':
           // format Python using the REST API
           formatted = (
@@ -163,7 +159,7 @@
       }
 
       // replace the document with the formatted one
-      if (formatted) {
+      if (formatted && view.state.doc === document) {
         replace(view, formatted);
       }
     } catch (error) {

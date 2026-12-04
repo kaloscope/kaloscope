@@ -105,7 +105,7 @@
           $start: 'details_start',
           id: page.params.rsrc_id,
           chapter_id: chapterId,
-          dash_supported: isDashSupported(),
+          dash_supported: await isDashSupported(),
           ua: {
             ...userAgent,
             navigator: {

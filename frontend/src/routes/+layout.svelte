@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onNavigate } from '$app/navigation';
-  import { Alerts, DownloadPrompt, Messages } from '$lib/components';
+  import { Alerts, Messages } from '$lib/components';
   import { user } from '$lib/stores.svelte';
   import { sniffer } from '$lib/utils/browser';
   import { throttle } from '$lib/utils/timing';
@@ -18,9 +18,6 @@
   // import style sources
   import 'tippy.js/animations/scale.css';
   import 'tippy.js/dist/tippy.css';
-  import 'xgplayer/dist/index.min.css';
-  import 'xgplayer/es/plugins/danmu/index.css';
-  import 'xgplayer/es/plugins/track/index.css';
   import '../app.css';
 
   let { children }: { children: Snippet } = $props();
@@ -71,7 +68,6 @@
 {@render children()}
 <Alerts />
 <Messages />
-<DownloadPrompt />
 {#await import('$lib/components/common/feature/ReloadPrompt.svelte') then { default: ReloadPrompt }}
   <ReloadPrompt />
 {/await}
