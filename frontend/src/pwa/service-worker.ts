@@ -2,7 +2,11 @@
 /// <reference no-default-lib="true"/>
 /// <reference lib="esnext" />
 /// <reference lib="webworker" />
+import { clientsClaim } from '@vite-pwa/workbox-swkit/core';
+import { ExpirationPlugin } from '@vite-pwa/workbox-swkit/expiration';
 import { cleanupOutdatedCaches, precacheAndRoute } from '@vite-pwa/workbox-swkit/precaching';
+import { registerRoute } from '@vite-pwa/workbox-swkit/routing';
+import { CacheFirst } from '@vite-pwa/workbox-swkit/strategies';
 import {
   KALOSCOPE_NOTIFICATION,
   type ServiceWorkerNotificationMessage,
@@ -84,8 +88,33 @@ const precacheManifest = self.__WB_MANIFEST.filter((entry) => {
   return !mutableFrontendPaths.has(pathname) && !pathname.endsWith('.html');
 });
 
-// cache only immutable build assets during installation
+// install the public shell and revisioned app icons
 precacheAndRoute(precacheManifest);
+
+// cache optional chunks and font subsets when a controlled page requests their fingerprinted URL
+const immutableAsset = /^\/_app\/immutable\/(?:assets\/[^/]+\.(?:css|woff2?)|(?:chunks|entry|nodes)\/[^/]+\.js)$/;
+registerRoute(
+  ({ sameOrigin, url }) => sameOrigin && !url.search && immutableAsset.test(url.pathname),
+  new CacheFirst({
+    cacheName: `kaloscope-immutable-${self.registration.scope}`,
+    plugins: [
+      {
+        /**
+         * Keep failed requests and HTML fallbacks eligible for a network retry.
+         *
+         * @param context - Workbox's candidate response for the requested immutable asset.
+         * @returns The response to store, or `null` to skip caching.
+         */
+        async cacheWillUpdate({ response }) {
+          const type = response.headers.get('content-type')?.toLowerCase();
+          return response.status === 200 && !response.redirected && type && !type.includes('html') ? response : null;
+        }
+      },
+      new ExpirationPlugin({ maxEntries: 256, maxAgeSeconds: 30 * 24 * 60 * 60, purgeOnQuotaError: true })
+    ]
+  })
+);
 
 // clean up incompatible Workbox caches
 cleanupOutdatedCaches();
+clientsClaim();

@@ -5,11 +5,15 @@ import { withPwa } from '@vite-pwa/sveltekit';
 import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vite';
 import devtoolsJson from 'vite-plugin-devtools-json';
+import { collectShellAssets } from './pwa-shell.ts';
+
+const shellAssets = new Set<string>();
 
 export default defineConfig({
   plugins: [
     devtoolsJson(),
     tailwindcss(),
+    collectShellAssets(shellAssets),
     withPwa(
       {
         preprocess: vitePreprocess(),
@@ -33,8 +37,15 @@ export default defineConfig({
       {
         strategies: 'buildSW',
         filename: 'service-worker.js',
-        // allow large feature chunks in the offline cache
-        maximumFileSizeToCacheInBytes: 4 * 1024 * 1024,
+        /**
+         * Emit the public shell's URLs after the client build has assigned their content hashes.
+         *
+         * @returns Manifest entries whose URLs identify their revisions.
+         */
+        async *additionalManifestEntriesGenerator() {
+          for (const url of [...shellAssets].sort()) yield { url, revision: null };
+          return undefined;
+        },
         scope: '/',
         base: '/',
         pwaAssets: {
@@ -51,7 +62,7 @@ export default defineConfig({
         },
         buildSW: {
           swSrc: 'src/pwa/service-worker.ts',
-          globPatterns: ['client/**/*.{js,css,ico,png,svg,webp,woff,woff2}']
+          globPatterns: ['client/**/*.{ico,png,svg,webp}']
         },
         devOptions: {
           enabled: true,
