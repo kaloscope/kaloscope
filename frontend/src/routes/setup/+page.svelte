@@ -13,7 +13,7 @@
   // the loading state and form schema
   const loading = createLoading();
   const schema = createFormSchema(({ text, password }) => ({
-    username: text().maxlength(32),
+    username: text().maxlength(32).autocomplete('username'),
     password: password().minlength(6).maxlength(64).autocomplete('new-password'),
     confirm_pwd: password().minlength(6).maxlength(64).autocomplete('new-password')
   }));
@@ -84,20 +84,20 @@
           }}
         >
           <fieldset class="fieldset gap-y-2">
-            <Label>{$_('field.username')}</Label>
+            <Label for="setup-username">{$_('field.username')}</Label>
             <label class="input w-full">
               <iconify-icon icon={icons.user}></iconify-icon>
-              <input class="grow" {...schema.username} />
+              <input id="setup-username" class="grow" {...schema.username} />
             </label>
-            <Label>{$_('password.initial')}</Label>
+            <Label for="setup-password">{$_('password.initial')}</Label>
             <label class="input w-full">
               <iconify-icon icon={icons.key}></iconify-icon>
-              <input class="grow" {...schema.password} />
+              <input id="setup-password" class="grow" {...schema.password} />
             </label>
-            <Label>{$_('password.confirm')}</Label>
+            <Label for="setup-confirm-password">{$_('password.confirm')}</Label>
             <label class="input w-full">
               <iconify-icon icon={icons.key}></iconify-icon>
-              <input class="grow" {...schema.confirm_pwd} />
+              <input id="setup-confirm-password" class="grow" {...schema.confirm_pwd} />
             </label>
             <button type="submit" class="btn mt-6 h-11 rounded-full shadow-sm btn-primary" disabled={$loading !== null}>
               {$_('app.setup_create_admin')}
