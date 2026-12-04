@@ -215,11 +215,21 @@ class FlowGraph(TortoiseModel):
     plans: ReverseRelation
 
     def success_rate(self) -> float | None:
-        """Calculate the success rate of the graph executions."""
-        if hasattr(self, "logs") and self.logs:
-            success = sum(1 for log in self.logs if log.ended_at)
-            return success / len(self.logs)
-        return None
+        """Calculate the fraction of retained runs that completed without node errors.
+
+        Log rows with the same `started_at` belong to one run. A row without
+        `ended_at` records an error, even if another branch produced output.
+
+        Returns:
+            The fraction of successful runs, or `None` when no logs are available.
+        """
+        logs = getattr(self, "logs", None)
+        if not logs:
+            return None
+
+        runs = {log.started_at for log in logs}
+        runs_with_errors = {log.started_at for log in logs if log.ended_at is None}
+        return len(runs - runs_with_errors) / len(runs)
 
     def average_time(self) -> float | None:
         """Calculate the average time taken for executions."""

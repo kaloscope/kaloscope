@@ -417,8 +417,8 @@ class WorkflowResult(RecordResult):
         "Omitted when template updates were not checked.",
     )
     success_rate: float | None = Field(
-        description="Fraction of retained execution log records with a completion "
-        "time, from 0 to 1; null when no records are available."
+        description="Fraction of retained runs that completed without node errors, "
+        "from 0 to 1. Each start time counts once. Null when no runs are logged."
     )
     average_time: float | None = Field(
         description="Average duration of completed executions in retained logs, in "
