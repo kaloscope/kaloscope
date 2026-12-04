@@ -6,6 +6,7 @@ from sanic import Config, Sanic
 from sanic.types.shared_ctx import SharedContext
 from tortoise.queryset import QuerySet
 
+from app.core.exceptions import BadRequestException
 from app.models.base import Page, TortoiseModel
 
 # https://docs.pydantic.dev/latest/concepts/serialization/#advanced-include-and-exclude
@@ -26,6 +27,33 @@ def _inc_exc(fields: tuple[str, ...] | IncExc) -> tuple[tuple[str, ...], IncExc 
     if isinstance(fields, tuple):
         return fields, None
     return (), fields
+
+
+def ordered_priorities(
+    ids: list[int | str], current: dict[int, int]
+) -> dict[int | str, int]:
+    """Assign consecutive priorities to a complete permutation of stored IDs.
+
+    Args:
+        ids: Record IDs in the requested order.
+        current: Stored priority by record ID.
+
+    Returns:
+        A priority for each ID in a range disjoint from the stored priorities.
+
+    Raises:
+        BadRequestException: If the order is empty or does not contain each
+            stored ID exactly once.
+    """
+    if not current or len(ids) != len(current):
+        raise BadRequestException()
+
+    priorities = current.values()
+    first = 1 if min(priorities) > len(ids) else max(priorities) + 1
+    ordered = {item_id: priority for priority, item_id in enumerate(ids, start=first)}
+    if ordered.keys() != current.keys():
+        raise BadRequestException()
+    return ordered
 
 
 class BaseService[M: TortoiseModel]:

@@ -94,7 +94,7 @@ from app.models.user import (
     UserPermission,
     UserRole,
 )
-from app.services.base import BaseService
+from app.services.base import BaseService, ordered_priorities
 from app.services.flow import FlowGraphService, FlowTriggerService
 from app.utils.asyncio import write_in_thread
 from app.utils.disk import delete_path, file_state, original_file_info, rename_exclusive
@@ -2103,20 +2103,20 @@ class MediaLibService(BaseService[MediaLib], model=MediaLib):
 
     @classmethod
     @atomic()
-    async def update_priorities(cls, ids: list):
+    async def update_priorities(cls, ids: list[int | str]) -> None:
         """Update media library priorities.
 
         Args:
-            ids: Sorted media library IDs.
+            ids: All media library IDs in the requested order.
+
+        Raises:
+            BadRequestException: If the order is empty or an ID is missing,
+                repeated, or unknown.
         """
-        libs = await MediaLib.all()
-        if set(ids) != set(lib.id for lib in libs):
-            raise KaloscopeException(ErrorCode.BAD_REQUEST)
-        # avoid duplicate priorities
-        priorities = [lib.priority for lib in libs]
-        start_priority = 1 if min(priorities) > len(ids) else max(priorities) + 1
+        libs = await MediaLib.all().only("id", "priority")
+        priorities = ordered_priorities(ids, {lib.id: lib.priority for lib in libs})
         for lib in libs:
-            lib.priority = start_priority + ids.index(lib.id)
+            lib.priority = priorities[lib.id]
         await MediaLib.bulk_update(libs, fields=["priority"])
 
     @classmethod

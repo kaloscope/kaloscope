@@ -11,7 +11,7 @@ from app.models.network import (
     URLRuleDNS,
     URLRuleUpsert,
 )
-from app.services.base import BaseService
+from app.services.base import BaseService, ordered_priorities
 from app.utils.crypto import xor_encrypt
 
 
@@ -20,20 +20,20 @@ class URLRuleService(BaseService[URLRule], model=URLRule):
 
     @classmethod
     @atomic()
-    async def update_priorities(cls, ids: list):
+    async def update_priorities(cls, ids: list[int | str]) -> None:
         """Update URL rule priorities.
 
         Args:
-            ids: Sorted URL rule IDs.
+            ids: All URL rule IDs in the requested order.
+
+        Raises:
+            BadRequestException: If the order is empty or an ID is missing,
+                repeated, or unknown.
         """
-        rules = await URLRule.all()
-        if set(ids) != set(rule.id for rule in rules):
-            raise KaloscopeException(ErrorCode.BAD_REQUEST)
-        # avoid duplicate priorities
-        priorities = [rule.priority for rule in rules]
-        start_priority = 1 if min(priorities) > len(ids) else max(priorities) + 1
+        rules = await URLRule.all().only("id", "priority")
+        priorities = ordered_priorities(ids, {rule.id: rule.priority for rule in rules})
         for rule in rules:
-            rule.priority = start_priority + ids.index(rule.id)
+            rule.priority = priorities[rule.id]
         await URLRule.bulk_update(rules, fields=["priority"])
 
     @classmethod

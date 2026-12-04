@@ -114,7 +114,7 @@ from app.models.flow import FlowGraph, GraphCategory, GraphState
 from app.models.media import LibType, MediaLib
 from app.models.review_decision import AssistantReviewDecision, review_attempt
 from app.models.user import User, UserInfo, UserRole
-from app.services.base import BaseService
+from app.services.base import BaseService, ordered_priorities
 from app.services.flow import FlowGraphService
 from app.services.media import MediaLibService
 from app.services.subscription_intent import prior_validations
@@ -564,20 +564,22 @@ class DownloaderService(BaseService[Downloader], model=Downloader):
 
     @classmethod
     @atomic()
-    async def update_priorities(cls, ids: list):
+    async def update_priorities(cls, ids: list[int | str]) -> None:
         """Update downloader priorities.
 
         Args:
-            ids: Sorted downloader IDs.
+            ids: All downloader IDs in the requested order.
+
+        Raises:
+            BadRequestException: If the order is empty or an ID is missing,
+                repeated, or unknown.
         """
-        downloaders = await Downloader.all()
-        if set(ids) != set(d.id for d in downloaders):
-            raise KaloscopeException(ErrorCode.BAD_REQUEST)
-        # avoid duplicate priorities
-        priorities = [downloader.priority for downloader in downloaders]
-        start_priority = 1 if min(priorities) > len(ids) else max(priorities) + 1
+        downloaders = await Downloader.all().only("id", "priority")
+        priorities = ordered_priorities(
+            ids, {downloader.id: downloader.priority for downloader in downloaders}
+        )
         for downloader in downloaders:
-            downloader.priority = start_priority + ids.index(downloader.id)
+            downloader.priority = priorities[downloader.id]
         await Downloader.bulk_update(downloaders, fields=["priority"])
 
     @classmethod
