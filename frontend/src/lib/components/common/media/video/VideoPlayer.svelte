@@ -137,6 +137,9 @@
   import { v4 as uuidv4 } from 'uuid';
   import Player, { Events, SimplePlayer } from 'xgplayer';
   import DefaultPreset from './plugins/preset';
+  import 'xgplayer/dist/index.min.css';
+  import 'xgplayer/es/plugins/danmu/index.css';
+  import 'xgplayer/es/plugins/track/index.css';
   import VideoSettings, { formatDanmakus } from './VideoSettings.svelte';
 
   const { width = '100%', height = '100%', onhistory }: VideoPlayerOptions = $props();

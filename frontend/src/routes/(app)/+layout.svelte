@@ -2,18 +2,38 @@
   import { afterNavigate, beforeNavigate } from '$app/navigation';
   import { page } from '$app/state';
   import { api } from '$lib/api';
-  import { AssistantPanel, Dock, Navbar } from '$lib/components';
+  import { AssistantPanel, Dock, Navbar, alert, setDownloadPrompt } from '$lib/components';
+  import type DownloadForm from '$lib/components/business/download/DownloadPrompt.svelte';
   import { headTitle } from '$lib/i18n';
   import { freeze, histories, navIcon, positions, subroutes, urlparams, user } from '$lib/stores.svelte';
   import type { Resp, User } from '$lib/types';
   import { compactRecord } from '$lib/utils/object';
   import { normalizePathname } from '$lib/utils/url';
   import { SvelteFlowProvider } from '@xyflow/svelte';
-  import { untrack, type Snippet } from 'svelte';
+  import { onDestroy, tick, untrack, type Snippet } from 'svelte';
   import { Spring } from 'svelte/motion';
   import type { LayoutData } from './$types';
 
   let { data, children }: { data: LayoutData; children: Snippet } = $props();
+
+  let DownloadPrompt = $state<typeof DownloadForm>();
+  let downloadForm: DownloadForm | undefined = $state();
+  let active = true;
+  onDestroy(() => (active = false));
+  setDownloadPrompt(async (uri, oncreate) => {
+    if (!DownloadPrompt) {
+      try {
+        const module = await import('$lib/components/business/download/DownloadPrompt.svelte');
+        if (!active) return;
+        DownloadPrompt = module.default;
+      } catch {
+        if (active) alert({ level: 'error', message: 'resource_load_failed' });
+        return;
+      }
+    }
+    await tick();
+    downloadForm?.show(uri, oncreate);
+  });
 
   // the main route of the current page
   let mainRoute = $derived(data.navs.find((nav) => page.url.pathname.startsWith(nav.path)));
@@ -234,4 +254,8 @@
 <Dock navs={data.navs} />
 {#if user.current?.role === 'admin'}
   <AssistantPanel />
+{/if}
+
+{#if DownloadPrompt}
+  <DownloadPrompt bind:this={downloadForm} />
 {/if}

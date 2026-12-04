@@ -1,6 +1,5 @@
 import { MEDIA_STREAM_PREFIX } from '$lib/constants';
 import type { MediaItem, TranscodeOptions } from '$lib/types';
-import Shaka from 'xgplayer-shaka';
 import type { IUrl } from 'xgplayer/es/defaultConfig';
 
 /**
@@ -49,17 +48,21 @@ export function isTranscodedStream(url: IUrl | null | undefined): boolean {
 }
 
 /**
- * Check whether the current browser can play the DASH streams.
+ * Check DASH support when an indexer requests the browser's playback capabilities.
  *
- * @returns Whether Shaka and the required MediaSource codecs are supported.
+ * @returns Whether the required MediaSource codecs and Shaka are available.
  */
-export function isDashSupported(): boolean {
+export async function isDashSupported(): Promise<boolean> {
   const mediaSource = globalThis.MediaSource;
-  if (!Shaka.isSupported() || !mediaSource?.isTypeSupported) {
+  const codecs = ['video/mp4; codecs="avc1.640028"', 'audio/mp4; codecs="mp4a.40.2"'];
+  if (!mediaSource?.isTypeSupported || !codecs.every((codec) => mediaSource.isTypeSupported(codec))) return false;
+
+  try {
+    const { default: Shaka } = await import('xgplayer-shaka');
+    return Shaka.isSupported();
+  } catch {
     return false;
   }
-  const dashMediaTypes = ['video/mp4; codecs="avc1.640028"', 'audio/mp4; codecs="mp4a.40.2"'];
-  return dashMediaTypes.every((type) => mediaSource.isTypeSupported(type));
 }
 
 /**

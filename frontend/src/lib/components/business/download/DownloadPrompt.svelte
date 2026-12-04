@@ -1,9 +1,14 @@
-<script lang="ts" module>
+<script lang="ts">
+  import { enhance } from '$app/forms';
   import { api } from '$lib/api';
+  import { FileTree, Label, Modal, Select } from '$lib/components';
   import { DEFAULT_SUB_PATTERN, DEFAULT_SUB_REPL } from '$lib/constants';
   import { TransferMethod } from '$lib/enums';
   import { createFormSchema, createLoading } from '$lib/helpers';
+  import { _ } from '$lib/i18n';
+  import { icons } from '$lib/icons';
   import type { DownloadDir, Downloader, MediaLib, Resp } from '$lib/types';
+  import { onDestroy } from 'svelte';
 
   // the modal dialog and file tree instance
   let modal: Modal;
@@ -21,6 +26,11 @@
   let supportsHardlink: boolean = $state(true);
   let subPattern: string = $state(DEFAULT_SUB_PATTERN);
   let subRepl: string = $state(DEFAULT_SUB_REPL);
+
+  const platformReady = getPlatform().then((platform) => {
+    supportsHardlink = platform !== 'win32';
+    transferMethod = supportsHardlink ? 'hardlink' : 'symlink';
+  });
 
   // the torrent input and magnet link
   let files: FileList | null = $state(null);
@@ -53,73 +63,54 @@
   // callback after task creation
   let oncreate: (() => void) | null;
 
-  /**
-   * Show the download prompt modal.
-   *
-   * @param uri - The URI to download, if any.
-   * @param callback - Optional callback to execute after the download is created.
-   */
-  export function downloadPrompt(uri?: string | null, callback?: () => void) {
-    init().then(() => {
-      oncreate = callback ?? null;
-      // if a URI is provided, use it as the link and clear the files
-      if (uri) {
-        link = uri;
-        files = null;
-        modal.show();
-        return;
-      }
-      // if no URI is provided, try to read a link from the clipboard
-      if (navigator.clipboard) {
-        navigator.clipboard
-          .readText()
-          .then((text) => {
-            text = text.trim();
-            if (!text || text === link) {
-              return null;
-            }
-            // check if the text is a valid download link
-            return api
-              .post('download/validate', {
-                body: text,
-                searchParams: downloaderId ? { downloader_id: downloaderId } : undefined
-              })
-              .json<Resp<boolean>>()
-              .then(({ data }) => (data ? text : null));
-          })
-          .then((text) => {
-            if (text) {
-              link = text;
-              files = null;
-            }
-          })
-          .finally(() => modal.show());
-      } else {
-        modal.show();
-      }
-    });
-  }
+  let openRequest = 0;
+  onDestroy(() => openRequest++);
 
   /**
-   * Initialize the component.
+   * Open the form with the latest download destinations and optional source.
+   *
+   * @param uri - Download URI, or try the clipboard when omitted.
+   * @param callback - Callback to run after creating the task.
+   * @returns A promise that settles when the prompt opens or is superseded.
    */
-  async function init() {
-    const [_directories, _downloaders, _mediaLibs] = await Promise.all([
+  export async function show(uri?: string | null, callback?: () => void): Promise<void> {
+    const request = ++openRequest;
+    const [directories, clients, libraries] = await Promise.all([
       getDirectories(),
       getDownloaders(),
-      getMediaLibs()
+      getMediaLibs(),
+      platformReady
     ]);
-    downloaders = _downloaders;
-    mediaLibs = _mediaLibs;
-    // set the initial values
-    if (!directory) {
-      directory = _directories[0] || null;
+    if (request !== openRequest) return;
+    downloaders = clients;
+    mediaLibs = libraries;
+    directory ??= directories[0] ?? null;
+    if (!clients.length) downloaderId = 0;
+    else if (!downloaderId) downloaderId = clients.find((client) => client.status !== 'down')?.id ?? 0;
+
+    if (!uri && navigator.clipboard) {
+      try {
+        const text = (await navigator.clipboard.readText()).trim();
+        if (text && text !== link) {
+          const { data } = await api
+            .post('download/validate', {
+              body: text,
+              searchParams: downloaderId ? { downloader_id: downloaderId } : undefined
+            })
+            .json<Resp<boolean>>();
+          if (data) uri = text;
+        }
+      } catch {
+        // manual entry is available when clipboard access or link validation fails
+      }
     }
-    if (downloaders.length === 0) {
-      downloaderId = 0;
-    } else if (!downloaderId) {
-      downloaderId = downloaders.find((d) => d.status !== 'down')?.id ?? 0;
+    if (request !== openRequest) return;
+    if (uri) {
+      link = uri;
+      files = null;
     }
+    oncreate = callback ?? null;
+    modal.show();
   }
 
   /**
@@ -208,28 +199,6 @@
         loading.end();
       });
   }
-</script>
-
-<script lang="ts">
-  import { enhance } from '$app/forms';
-  import { FileTree, Label, Modal, Select } from '$lib/components';
-  import { _ } from '$lib/i18n';
-  import { icons } from '$lib/icons';
-  import { onMount } from 'svelte';
-
-  let _modal: Modal;
-  let _fileTree: FileTree;
-
-  onMount(() => {
-    // assign the modal dialog and file tree instances to the module variables
-    modal = _modal;
-    fileTree = _fileTree;
-    // initialize platform-dependent variables once at mount time
-    getPlatform().then((platform) => {
-      supportsHardlink = platform !== 'win32';
-      transferMethod = supportsHardlink ? 'hardlink' : 'symlink';
-    });
-  });
 
   $effect(() => {
     if (!acceptsTorrent) {
@@ -238,7 +207,7 @@
   });
 </script>
 
-<Modal icon={icons.download} title={$_('action.add', $_('entity.download'))} maxWidth="36rem" bind:this={_modal}>
+<Modal icon={icons.download} title={$_('action.add', $_('entity.download'))} maxWidth="36rem" bind:this={modal}>
   <form
     method="post"
     enctype="multipart/form-data"
@@ -352,7 +321,7 @@
 </Modal>
 
 <FileTree
-  bind:this={_fileTree}
+  bind:this={fileTree}
   onlyDirs={true}
   onconfirm={(stats) => {
     directory = { path: stats.path, free: stats.free };

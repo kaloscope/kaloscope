@@ -13,7 +13,7 @@
     DataView,
     DownloadRemove,
     DownloaderEmpty,
-    downloadPrompt,
+    getDownloadPrompt,
     Empty,
     HCell,
     Paginator,
@@ -50,6 +50,8 @@
 
   const pagination: PaginatorProps = $state({ current: 1, size: 50, onchange: search });
   const ordering = createSortField();
+  const downloadPrompt = getDownloadPrompt();
+
   const loading = createLoading();
   const loadingIds = new SvelteSet<number>();
 

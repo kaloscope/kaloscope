@@ -33,7 +33,7 @@ export default defineConfig({
       {
         strategies: 'buildSW',
         filename: 'service-worker.js',
-        // retain precaching for the shared editor and media bundle
+        // allow large feature chunks in the offline cache
         maximumFileSizeToCacheInBytes: 4 * 1024 * 1024,
         scope: '/',
         base: '/',
@@ -64,6 +64,14 @@ export default defineConfig({
       }
     )
   ],
+  build: {
+    rolldownOptions: {
+      treeshake: {
+        // these three indexes only re-export components, so initialize each feature through its actual imports
+        moduleSideEffects: [{ test: /\/src\/lib\/components\/(?:common\/|business\/)?index\.ts$/, sideEffects: false }]
+      }
+    }
+  },
   resolve: {
     alias: {
       $lib: fileURLToPath(new URL('./src/lib', import.meta.url))
