@@ -117,15 +117,15 @@
           }}
         >
           <fieldset class="fieldset gap-y-2">
-            <Label>{$_('field.username')}</Label>
+            <Label for="login-username">{$_('field.username')}</Label>
             <label class="input w-full">
               <iconify-icon icon={icons.user}></iconify-icon>
-              <input class="grow" {...schema.username} value={usernameValue} />
+              <input id="login-username" class="grow" {...schema.username} value={usernameValue} />
             </label>
-            <Label>{$_('field.password')}</Label>
+            <Label for="login-password">{$_('field.password')}</Label>
             <label class="input w-full">
               <iconify-icon icon={icons.key}></iconify-icon>
-              <input class="grow" {...schema.password} />
+              <input id="login-password" class="grow" {...schema.password} />
             </label>
             {#if loginError}
               <p role="alert" class="text-sm text-error">{$_(loginError)}</p>
