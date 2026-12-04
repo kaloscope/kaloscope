@@ -153,7 +153,7 @@ def test_workflow_page():
             item = first["items"][0]
             assert first["total"] == second["total"] == 2
             assert item["id"] == old.id
-            assert item["success_rate"] == 1 / 3
+            assert item["success_rate"] == 0
             assert item["average_time"] == pytest.approx(0.013)
             assert item["last_exec"] == last
             assert item["node_types"] == ["search_start"]
@@ -167,5 +167,40 @@ def test_workflow_page():
                 item[key] is None
                 for key in ("success_rate", "average_time", "last_exec")
             )
+
+    asyncio.run(run())
+
+
+def test_run_success_rate():
+    async def run():
+        async with memory_db():
+            graph = await FlowGraph.create(
+                name="Schedule", category="schedule", state="published"
+            )
+            clean = datetime(2026, 1, 1, tzinfo=UTC)
+            mixed = clean + timedelta(microseconds=1)
+            end = clean + timedelta(seconds=1)
+
+            async def rate():
+                page = await FlowGraphService.list_graphs(GraphQuery(), ADMIN)
+                return page["items"][0]["success_rate"]
+
+            await FlowLog.create(graph=graph, started_at=clean, ended_at=end)
+            assert await rate() == 1
+
+            await FlowLog.create(graph=graph, started_at=mixed, node_id="first-error")
+            await FlowLog.create(
+                graph=graph, started_at=mixed, ended_at=end, retval=["output"]
+            )
+            assert await rate() == 0.5
+
+            await FlowLog.create(graph=graph, started_at=mixed, node_id="another-error")
+            assert await rate() == 0.5
+
+            await FlowLog.create(graph=graph, started_at=clean, ended_at=end)
+            assert await rate() == 0.5
+
+            await FlowLog.create(graph=graph, started_at=end, node_id="error-only")
+            assert await rate() == 1 / 3
 
     asyncio.run(run())
