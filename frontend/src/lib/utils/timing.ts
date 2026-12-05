@@ -1,44 +1,40 @@
 /**
- * Debounce calls to a function.
+ * Run a function once per burst of calls.
  *
  * @param func - Function to debounce.
- * @param timeout - Debounce timeout in milliseconds.
- * @param immediate - Whether to trigger the function immediately.
- * @returns The debounced function.
+ * @param timeout - Quiet period in milliseconds after the latest call.
+ * @param immediate - Run the first call immediately instead of running the last call after the quiet period.
+ * @returns A function whose promise settles with the callback's result or error, or resolves to `undefined` if skipped.
  */
 export function debounce<F extends (...args: Parameters<F>) => ReturnType<F>>(
   func: F,
   timeout: number = 500,
   immediate: boolean = false
-): (...args: Parameters<F>) => Promise<ReturnType<F> | undefined> {
-  let timeoutId: ReturnType<typeof setTimeout> | null;
-  return (...args: Parameters<F>) => {
-    return new Promise((resolve, reject) => {
-      if (timeoutId) {
-        clearTimeout(timeoutId);
-        if (immediate) {
-          // resolve `undefined` if debounced
-          resolve(undefined);
-        }
-      } else if (immediate) {
-        try {
-          resolve(func(...args));
-        } catch (error) {
-          reject(error);
-        }
-      }
-      timeoutId = setTimeout(() => {
+): (...args: Parameters<F>) => Promise<Awaited<ReturnType<F>> | undefined> {
+  let cancelPending: (() => void) | undefined;
+
+  return (...args) =>
+    new Promise((resolve, reject) => {
+      const runNow = immediate && !cancelPending;
+      cancelPending?.();
+
+      const timer = setTimeout(() => {
+        cancelPending = undefined;
         if (!immediate) {
           try {
-            resolve(func(...args));
+            resolve(Promise.resolve(func(...args)));
           } catch (error) {
             reject(error);
           }
         }
-        timeoutId = null;
       }, timeout);
+      cancelPending = () => {
+        clearTimeout(timer);
+        if (!immediate) resolve(undefined);
+      };
+
+      if (immediate) resolve(runNow ? Promise.resolve(func(...args)) : undefined);
     });
-  };
 }
 
 /**
