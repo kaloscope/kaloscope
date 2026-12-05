@@ -18,6 +18,7 @@ from app.core.exceptions import (
     ForbiddenException,
     KaloscopeException,
     NotFoundException,
+    UnauthorizedException,
 )
 from app.core.flow.nodes.base import start_config
 from app.core.media.common import ContentError
@@ -91,29 +92,27 @@ class UserService(BaseService[User], model=User):
     async def login(
         cls, username: str, password: str, ambiguity: bool = True
     ) -> UserInfo:
-        """Login with the username and password.
+        """Authenticate the account and build its session profile.
 
         Args:
             username: Entered username.
             password: Entered password.
-            ambiguity: Whether to return a more ambiguous error message. Defaults to
-                `True`.
-
-        Raises:
-            KaloscopeException: If the user is not found or the password is incorrect.
+            ambiguity: Whether to report all invalid credentials as `login_failed`.
 
         Returns:
-            Login user object.
+            Session profile for the authenticated account.
+
+        Raises:
+            UnauthorizedException: If invalid credentials require a generic error.
+            KaloscopeException: If the caller requested the specific credential error.
         """
         user = await User.get_or_none(username=username)
-        if user is None:
-            raise KaloscopeException(
-                ErrorCode.LOGIN_FAILED if ambiguity else ErrorCode.USER_NOT_FOUND
-            )
-        if user.password != encrypt(password):
-            raise KaloscopeException(
-                ErrorCode.LOGIN_FAILED if ambiguity else ErrorCode.INCORRECT_PASSWORD
-            )
+        if user is None or user.password != encrypt(password):
+            if ambiguity:
+                raise UnauthorizedException(ErrorCode.LOGIN_FAILED)
+            if user is None:
+                raise KaloscopeException(ErrorCode.USER_NOT_FOUND)
+            raise KaloscopeException(ErrorCode.INCORRECT_PASSWORD)
         # set default preferences
         preferences = cls.preferences_for(user.preferences, user.role)
         # construct the login user object

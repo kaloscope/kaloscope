@@ -469,7 +469,7 @@ class LibWatcher:
                 `False`.
 
         Raises:
-            KaloscopeException: If the requested scan is already in progress.
+            KaloscopeException: With status `409` if the requested scan is in progress.
             OrganizePendingError: If pending organization cannot finish safely.
             ContentError: If a reading root is unavailable or its ownership changes.
         """
@@ -483,7 +483,7 @@ class LibWatcher:
         if validate_request:
             # check if the path is already being scanned
             if self.is_scanning(path):
-                raise KaloscopeException(ErrorCode.SCAN_IN_PROGRESS)
+                raise KaloscopeException(ErrorCode.SCAN_IN_PROGRESS, status_code=409)
             self._scanning_paths.append(path)
 
             # check if the path is observed by the current worker

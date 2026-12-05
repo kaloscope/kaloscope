@@ -17,6 +17,7 @@ from app.core.exceptions import BadRequestException, ErrorCode
 from app.core.media import organizer, shelver
 from app.core.media.common import ContentError
 from app.core.media.coordination import library_lock
+from app.core.media.watcher import LibAction, LibWatcher
 from app.core.transcode import hls, output_dir
 from app.models.media import LibType, MediaEvent, MediaItem, MediaLib, MediaMetadata
 from app.models.user import PermType, User, UserPermission
@@ -175,6 +176,30 @@ def test_scan_library(tmp_path, lib_type):
             response = await client.get(f"/_api/media/lib/{lib.id}/scan")
             assert response.status_code == 503
             assert response.json()["message"] == "media_source_unavailable"
+
+    asyncio.run(run())
+
+
+def test_repeat_scan(tmp_path):
+    async def run():
+        async with memory_db(), _client(_user()) as client:
+            lib = await MediaLib.create(
+                name="Library", dir=str(tmp_path), lib_type=LibType.MOVIE, priority=1
+            )
+            app = cast(Any, client._transport).app
+            app.shared_ctx.lib_scanning_paths = []
+            app.shared_ctx.lib_watcher_actions = {}
+            app.ctx.lib_watcher = LibWatcher(app)
+            path = f"/_api/media/lib/{lib.id}/scan"
+
+            first = await client.get(path)
+            repeated = await client.get(path)
+
+            assert first.status_code == 204
+            assert repeated.status_code == 409
+            assert repeated.json()["message"] == "scan_in_progress"
+            assert app.ctx.lib_watcher.is_scanning(lib.dir)
+            assert app.shared_ctx.lib_watcher_actions == {lib.dir: LibAction.SCAN}
 
     asyncio.run(run())
 

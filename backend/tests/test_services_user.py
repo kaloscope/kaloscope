@@ -429,6 +429,25 @@ def test_delete_requires_admin(monkeypatch, caller):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("username", ["Reader", "Missing"])
+def test_invalid_login(monkeypatch, username):
+    async def run():
+        async with memory_db(), _client(monkeypatch) as (client, app):
+            await UserService.create("Reader", "sample-pass")
+
+            response = await client.post(
+                "/_api/auth/login",
+                data={"username": username, "password": "wrong-pass"},
+            )
+
+            assert response.status_code == 401
+            assert response.json()["message"] == "login_failed"
+            assert SESSION_ID not in client.cookies
+            assert not app.shared_ctx.sessions
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("credentials", ["cookie", "header", "both", "different"])
 def test_logout_session(monkeypatch, credentials):
     async def run():
