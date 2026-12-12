@@ -38,7 +38,7 @@ from app.services.subscription_intent import (
     requested_title,
     revised_subscription_plan,
 )
-from app.utils.json import dumps
+from app.utils.json import dumps, loads
 from tests.test_assistant_persistence import MODEL, database, request
 from tests.test_download_plan_authoring import fixture_plan
 from tests.test_download_plan_authoring import isolate as isolate
@@ -368,6 +368,110 @@ def test_answer_scope(case):
                     retry_of=answer.id,
                 )
             assert await subscription_intent(answer) is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    ["release", "no_matches", "no_downloader", "blocked", "questions", "search"],
+)
+def test_subscription_questions(monkeypatch, scenario):
+    catalogs = []
+    searches = []
+    available = scenario not in {"no_matches", "no_downloader", "search"}
+    options = {"label": "ANi", "detail": "Lantern"}
+    question = {"questions": [{"title": "发布组", "options": [options]}]}
+    search = engine_fixture(
+        monkeypatch,
+        {
+            "items": []
+            if scenario == "no_matches"
+            else [{"id": "a", "title": "[ANi] Lantern"}]
+        },
+    )
+
+    async def run():
+        async with database() as (owner, _):
+            graph, downloader, body = await fixture_plan(filters={})
+            if scenario == "no_downloader":
+                await downloader.delete()
+            steps = [
+                ("search_indexer", {"workflow_id": graph.id, "keyword": "Lantern"}),
+            ]
+            if scenario == "blocked":
+                steps.append(("validate_download_plan", {"plan": {}}))
+            elif scenario == "questions":
+                steps.append(("discover_actions", {"domain": "questions"}))
+            steps.append(("ask_user", question))
+            if scenario == "release":
+                steps.append(
+                    (
+                        "validate_download_plan",
+                        {"plan": body.plan.model_dump(mode="json")},
+                    )
+                )
+
+            def handler(upstream):
+                payload = loads(upstream.content)
+                catalogs.append({tool["function"]["name"] for tool in payload["tools"]})
+                searches.extend(
+                    tool["function"]
+                    for tool in payload["tools"]
+                    if tool["function"]["name"] == "search_indexer"
+                )
+                name, args = steps.pop(0)
+                return response(
+                    [
+                        chunk(
+                            {
+                                "role": "assistant",
+                                "tool_calls": [call_delta(name, dumps(args).decode())],
+                            },
+                            "tool_calls",
+                        )
+                    ]
+                )
+
+            configure(monkeypatch, handler)
+            conversation = await Sessions.create(
+                ConversationCreate.model_validate({"model": MODEL}), owner
+            )
+            prompt = (
+                "帮我订阅 Lantern。发布组还没定，先问我。"
+                if scenario != "search"
+                else "搜一下 Lantern，问我喜欢哪个发布组。"
+            )
+            events = [
+                event
+                async for event in AssistantService.persistent_stream(
+                    conversation["id"], request("choices", prompt=prompt), owner
+                )
+            ]
+            assert events[-1].event == "done"
+            results = [event.data for event in events if event.event == "tool_result"]
+            assert results[0]["ok"] and search.await_count == 1
+            assert searches
+            for schema in searches:
+                assert ("sources=true" in schema["description"]) == (
+                    scenario == "search"
+                )
+                assert ("sources" in schema["parameters"]["properties"]) == (
+                    scenario == "search"
+                )
+            if available:
+                assert "validate_download_plan" in catalogs[1]
+                assert "ask_user" not in catalogs[1]
+            if scenario == "release":
+                assert results[1]["error"]["code"] == "bad_request"
+                assert "validate_download_plan" in results[1]["error"]["guidance"]
+                assert results[-1]["data"]["subscription"]
+            else:
+                assert "ask_user" in catalogs[-1]
+                assert "subscription" not in results[-1]["data"]
+            assert results[-1]["name"] == "ask_user" and results[-1]["ok"]
+            assert not await DownloadPlan.all().exists()
+            download.notify_download_changes.assert_not_called()
 
     asyncio.run(run())
 

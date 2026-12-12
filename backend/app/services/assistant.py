@@ -46,6 +46,7 @@ from app.core.ai.tools import (
     execute_tool,
     media_change_workflows,
     media_resources,
+    tool_error,
     tool_schemas,
 )
 from app.core.decorators import require_browser_admin
@@ -126,7 +127,7 @@ requested endpoints; template checks use fixtures. Media/download reads change n
 Resolve targets/defaults from page/tools. Answer reads directly.
 Need choices? discover_actions(questions), ask_user. Ambiguous plans: plan_ids.
 订阅/subscribe or download once: list_workflows(category=indexer), search_indexer.
-Subscriptions: search, validate for release selection; create after the answer.
+Subscriptions: search, validate for a single server-bound choice card.
 Copy template/publish: discover_actions(workspace), inspect_workspace, create/review.
 New blank workflow: infer name/category/purpose; create_workflow_draft FIRST, then
 designer handoff. Use defaults, ask only missing inputs. Layout: columns
@@ -662,6 +663,7 @@ class AssistantService:
         pending_subscription = (
             subscription_answer or revising or explicit_subscription(turn.prompt)
         )
+        subscription_preview = False
         named_replacement = None
         if (
             not answer_only
@@ -762,10 +764,35 @@ class AssistantService:
             if pending_subscription:
                 for schema in schemas:
                     if schema["function"]["name"] == "search_indexer":
+                        schema["function"]["description"] = (
+                            "Search subscription metadata only (10s/page, up to 20). "
+                            "Use the title and declared filters."
+                        )
                         schema["function"]["parameters"]["properties"].pop(
                             "sources", None
                         )
             request_schemas = [] if finish_only else schemas
+            validate_first = (
+                pending_subscription
+                and not confirmed
+                and subscription_preview
+                and any(
+                    entry["function"]["name"] == "validate_download_plan"
+                    for entry in request_schemas
+                )
+            )
+            if validate_first:
+                # only validation can bind release choices to the reviewed plan
+                request_schemas = [
+                    entry
+                    for entry in request_schemas
+                    if entry["function"]["name"] != "ask_user"
+                ]
+                ending[-1]["content"] += (
+                    " Use validate_download_plan to ask for release and destination "
+                    "choices, even if the user asks to choose first. For a separate "
+                    "blocker, use discover_actions(questions)."
+                )
 
             if context_size([*messages, *ending], request_schemas) > min(
                 MAX_CONTEXT_BYTES, input_budget - output_budget
@@ -893,7 +920,7 @@ class AssistantService:
                     model=turn.model["model_id"],
                     messages=request_messages,
                     tool_choice="none" if finish_only else omit,
-                    tools=omit if finish_only else schemas,
+                    tools=omit if finish_only else request_schemas,
                     max_completion_tokens=(generation_output or omit)
                     if openai_options
                     else omit,
@@ -1086,7 +1113,17 @@ class AssistantService:
                         wrong_target = (
                             loads(call.function.arguments).get("plan_id") != target_id
                         )
-                if navigate_away:
+                if (
+                    validate_first
+                    and call.function.name == "ask_user"
+                    and call is not question_call
+                ):
+                    result = tool_error(
+                        ErrorCode.BAD_REQUEST,
+                        "Call validate_download_plan for subscription choices. "
+                        "Use discover_actions(questions) for other blockers.",
+                    )
+                elif navigate_away:
                     result = {
                         "ok": False,
                         "error": {
@@ -1134,6 +1171,19 @@ class AssistantService:
                             else {}
                         ),
                     )
+                if pending_subscription and call.function.name == "search_indexer":
+                    preview = result.get("data") or {}
+                    defaults = (preview.get("subscription") or {}).get("defaults") or {}
+                    subscription_preview = bool(
+                        result["ok"]
+                        and preview.get("status") == "ok"
+                        and preview.get("items")
+                        and defaults.get("downloader_id")
+                        and defaults.get("dir")
+                    )
+                elif call.function.name == "validate_download_plan":
+                    # a failed validation may need information only the user can supply
+                    subscription_preview = False
                 if key := _invalid_call_key(
                     call.function.name, call.function.arguments, result
                 ):

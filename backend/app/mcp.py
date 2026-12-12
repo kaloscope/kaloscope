@@ -709,7 +709,7 @@ def create_server() -> MCPServer:
         return PlanOptionsResult.model_validate(
             await _read(
                 DownloadPlanService.authoring_options(
-                    workflow_id, _user(ctx), page_num, page_size
+                    workflow_id, _user(ctx), page_num, page_size, for_mcp=True
                 )
             )
         )

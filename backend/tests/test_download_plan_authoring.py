@@ -164,6 +164,10 @@ def test_options(monkeypatch):
             )
 
             assert first["published"] and first["search"]["keyword"]["required"]
+            rules = first["creation_rules"]
+            assert "validate_download_plan" in rules and "ask_user" in rules
+            assert "After the answer, search" not in rules
+            assert "sources=true" not in rules
             assert first["downloaders"]["total"] == 2
             assert first["downloaders"]["has_more"]
             assert not second["downloaders"]["has_more"]
@@ -589,6 +593,9 @@ def test_mcp():
                 token="admin",
             )
             assert options["structuredContent"]["published"]
+            rules = options["structuredContent"]["creation_rules"]
+            assert "confirmed=true" in rules and "ask_user" not in rules
+            assert "question group" not in rules
 
             checked = await call(
                 app,

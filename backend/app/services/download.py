@@ -2784,7 +2784,13 @@ class DownloadPlanService(BaseService[DownloadPlan], model=DownloadPlan):
 
     @classmethod
     async def authoring_options(
-        cls, workflow_id: int, user: UserInfo, page_num: int = 1, page_size: int = 20
+        cls,
+        workflow_id: int,
+        user: UserInfo,
+        page_num: int = 1,
+        page_size: int = 20,
+        *,
+        for_mcp: bool = False,
     ) -> dict:
         """Read published search settings and a page of safe downloader choices.
 
@@ -2793,6 +2799,7 @@ class DownloadPlanService(BaseService[DownloadPlan], model=DownloadPlan):
             user: Current account with workflow permissions.
             page_num: One-based downloader page.
             page_size: Number of downloader choices, at most 50.
+            for_mcp: Explain external confirmation instead of the in-app question card.
 
         Returns:
             Published settings, downloader capabilities and recent directories.
@@ -2828,6 +2835,19 @@ class DownloadPlanService(BaseService[DownloadPlan], model=DownloadPlan):
         )
         if not directories:
             directories = [str(default_download_directory())]
+        confirmation = (
+            "MCP: validate_download_plan, show all settings and wait for explicit "
+            "confirmation. Search changed inputs and validate changed settings "
+            "before approval. Then create_download_plan with confirmed=true and "
+            "a stable request_id. Reuse it on retries. "
+            if for_mcp
+            else "For a subscription order call validate_download_plan with plan, "
+            "omitting sample. It issues one ask_user card for release, download "
+            "directory and library. Never ask for those choices separately. "
+            "Complete answers submit the reviewed plan. Check the receipt. "
+            "Do not search or create again after submission. For preview only, "
+            "wait for approval. "
+        )
         return {
             "workflow_id": graph.id,
             "workflow_name": graph.name,
@@ -2859,56 +2879,26 @@ class DownloadPlanService(BaseService[DownloadPlan], model=DownloadPlan):
             "interval_unit": "hours",
             "timezone": "UTC",
             "creation_rules": (
-                "For a one-time download, choose a suitable published indexer, "
-                "search_indexer with sources=true, and show numbered resources, "
-                "the actual downloader and directory in one reply. Say picking a "
-                "resource submits it with those defaults. On selection, validate "
-                "the exact offered source and create_download_task immediately. "
-                "Show new transfer effects or changed settings before submission. "
-                "For a new subscription, search the requested title and validate a "
-                "plan using explicit settings. Validation issues one required "
-                "question group covering release, download directory and library. "
-                "For an ongoing subscription default to total_limit=null. "
-                "Use preview defaults, omit sample and let validation issue the "
-                "card when the indexer and settings are known. An initial order never "
-                "approves a write. After the answer, search the confirmed keyword and "
-                "filters and validate the reviewed settings for creation. "
-                "Do not stop at navigation. "
-                "For preview/button approval wait. Keep the requested title "
-                "and preferences. In the first turn choose a suitable published "
-                "downloadable indexer for a preview; if several fit, recommend one "
-                "and offer alternatives in the same question. Search the title now. "
-                "Check overlaps once: list_media_items and list_download_plans "
-                "without workflow_id using the core title. Compare titles, years, "
-                "types and IDs; report "
-                "incomplete evidence briefly. Never reject or change an existing "
-                "plan because of a possible overlap. Copy defaults for omitted "
-                "settings (including interval and batch_limit). When a transfer "
-                "library is specified, use its editor naming defaults "
+                "Subscription: search the requested title on a published downloadable "
+                "indexer. Use declared filters and requested settings, otherwise "
+                "copy defaults including interval and batch_limit. Counts measure "
+                "resources. Ongoing plans default to total_limit=null. "
+                "Check list_media_items and list_download_plans without workflow_id "
+                "once by core title. Compare years, types and IDs. Note uncertainty. "
+                "Never reject or change a plan on possible overlap. Empty results "
+                "need revised inputs or agreement to wait. "
+                "For requested transfers inspect get_library_ingestion, disclose "
+                "library-wide bindings and default to "
                 f"sub_pattern={DEFAULT_TRANSFER_NAMING['sub_pattern']} and "
-                f"sub_repl={DEFAULT_TRANSFER_NAMING['sub_repl']} unless instructed "
-                "otherwise. Omit both while the library is undecided. Set sub_pattern "
-                "to an empty string if asked to preserve original paths. Counts "
-                "mean resources, not episodes; propose a total appropriate to an "
-                "ongoing subscription. Only use declared "
-                "filters. Validate a proposed plan before replying when possible. "
-                "Summarize the indexer, keyword/filters, schedule, per-check/total "
-                "limits, downloader/directory, optional transfer and first execution "
-                "briefly. Ask ALL remaining choices together; say accepting defaults "
-                "or supplying the choices will create it. Empty results need revised "
-                "inputs or agreement to wait. For library ingestion, inspect "
-                "get_library_ingestion and disclose any library-wide binding. "
-                "On the user's reply accepting or specifying the choices, re-search "
-                "changed inputs, validate changed settings and create immediately "
-                "with confirmed=true and the latest request_id; reuse the proposal "
-                "if unchanged. Do not ask again just to approve validation. "
-                "Questions, refusal and requests only "
-                "to preview are not approval. Ask again only for unresolved choices, "
-                "validation failures needing user input or newly discovered effects. "
-                "Reuse the request_id on retries. "
-                "Preview is not the first attempt: creation queues a fresh real search "
-                "and downloads, or waits for a future start/hourly check. Read the "
-                "receipt separately; creation is not download success."
+                f"sub_repl={DEFAULT_TRANSFER_NAMING['sub_repl']}. "
+                "An empty sub_pattern keeps paths. Omit both without a library. "
+                f"{confirmation}"
+                "Questions and previews grant no approval. Report first execution "
+                "from the receipt. Creating a plan does not prove download success. "
+                "For one-time downloads only, show numbered choices, downloader "
+                "and directory. Explain that choosing submits with these defaults. "
+                "Validate the exact chosen source and confirm changes or new "
+                "transfer effects before create_download_task."
             ),
         }
 
