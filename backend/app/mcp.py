@@ -27,6 +27,8 @@ from starlette.requests import Request as ASGIRequest
 from app.core.ai.queries import (
     DOWNLOAD_STORED_FIELDS,
     download_plans,
+    download_task_details,
+    media_children,
     season_coverage,
     trial_run,
 )
@@ -77,6 +79,7 @@ from app.models.mcp_results import (
     ApplyResult,
     DownloadIndexerInfo,
     DownloadResult,
+    DownloadTaskDetails,
     DownloadTaskResult,
     FavoritesPage,
     FavoriteStateResult,
@@ -87,6 +90,7 @@ from app.models.mcp_results import (
     LibraryStatus,
     MediaBatchResult,
     MediaBatchReviewResult,
+    MediaChildPage,
     MediaConfigReviewResult,
     MediaDetails,
     MediaRescrapeReviewResult,
@@ -1802,7 +1806,8 @@ def create_server() -> MCPServer:
         access="read",
         description=(
             "Read a media item's local metadata, metadata issues, owning library, "
-            "visible parent/children, TV season gaps, and `app_path`."
+            "visible parent/children, TV season gaps, and `app_path`. For episodes "
+            "or large collections, page with `list_media_children`."
         ),
     )
     async def get_media_item(
@@ -1835,6 +1840,60 @@ def create_server() -> MCPServer:
             details["season_coverage"] = coverage
         details["app_path"] = f"{MEDIA_PATH}/{details['lib']['id']}/{details['id']}"
         return MediaDetails.model_validate(details)
+
+    @server.tool(
+        access="read",
+        description=(
+            "Page visible children by season, episode, title and ID. Check TV "
+            "index gaps and multiple files without reading full media metadata."
+        ),
+    )
+    async def list_media_children(
+        ctx: Context,
+        item_id: Annotated[
+            _ResourceID,
+            Field(le=2**53 - 1, description="Parent item ID from `list_media_items`."),
+        ],
+        season: Annotated[
+            int | None,
+            Field(
+                ge=0,
+                le=2**53 - 1,
+                strict=True,
+                description="Season number, 0 for specials, or omit for all children.",
+            ),
+        ] = None,
+        offset: Annotated[
+            int,
+            Field(ge=0, strict=True, description="Zero-based filtered child offset."),
+        ] = 0,
+        limit: Annotated[
+            int,
+            Field(
+                ge=1, le=100, strict=True, description="Children per page, 1 to 100."
+            ),
+        ] = 20,
+    ) -> MediaChildPage:
+        """Read indexed child facts for one accessible parent.
+
+        Args:
+            ctx: Authenticated MCP context.
+            item_id: Parent item in the visible index.
+            season: Optional season applied before pagination.
+            offset: Start position within the filtered list.
+            limit: Maximum number of children to return.
+
+        Returns:
+            Ordered records, matching count, continuation and season coverage.
+
+        Raises:
+            ToolError: If the parent is unavailable or access is denied.
+        """
+        return MediaChildPage.model_validate(
+            await _read(
+                media_children(item_id, offset, limit, _user(ctx), season=season)
+            )
+        )
 
     @server.tool(
         access="read",
@@ -1895,6 +1954,51 @@ def create_server() -> MCPServer:
                     include=_MCP_DOWNLOAD_FIELDS,
                 )
             )
+        )
+
+    @server.tool(
+        access="read",
+        description=(
+            "Read one stored download task by ID, including progress, speeds, "
+            "available actions and a page of error text. No live polling. "
+            "Use `diagnose_download_ingestion` for transfer and index evidence."
+        ),
+    )
+    async def get_download_task(
+        ctx: Context,
+        task_id: Annotated[
+            _ResourceID,
+            Field(le=2**53 - 1, description="Task ID from `list_download_tasks`."),
+        ],
+        offset: Annotated[
+            int, Field(ge=0, strict=True, description="Zero-based error text offset.")
+        ] = 0,
+        limit: Annotated[
+            int,
+            Field(
+                ge=1,
+                le=2000,
+                strict=True,
+                description="Maximum error characters per page, from 1 to 2000.",
+            ),
+        ] = 2000,
+    ) -> DownloadTaskDetails:
+        """Read one stored download without polling or controlling its driver.
+
+        Args:
+            ctx: Authenticated MCP context.
+            task_id: Existing shared task ID.
+            offset: First character to include in the error text.
+            limit: Maximum number of error characters.
+
+        Returns:
+            Stored status with a paged error or `null` when none was recorded.
+
+        Raises:
+            ToolError: If the task is unavailable or access is denied.
+        """
+        return DownloadTaskDetails.model_validate(
+            await _read(download_task_details(task_id, offset, limit, _user(ctx)))
         )
 
     @server.tool(

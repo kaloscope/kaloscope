@@ -756,6 +756,38 @@ class SeasonCoverage(Result):
     )
 
 
+class MediaChild(Result):
+    """Describe one visible child without file paths or metadata snapshots."""
+
+    id: int
+    lib_id: int
+    parent_id: int
+    title: str | None
+    name: str
+    year: int | None
+    season: int | None
+    episode: int | None
+    rating: str | int | float | None
+
+
+class MediaChildPage(Result):
+    """Return one ordered child page and coverage for the represented seasons."""
+
+    item_id: int
+    library_id: int
+    section: Literal["children"]
+    data: list[MediaChild]
+    total: int = Field(description="Visible child count after the season filter.")
+    offset: int
+    next_offset: int | None = Field(description="Next item offset, or null at the end.")
+    season_coverage: list[SeasonCoverage] | None = Field(
+        default=None,
+        description="Whole-season index facts for up to 10 numbered seasons on "
+        "this page. The last indexed episode does not establish season length.",
+    )
+    omitted_seasons_on_page: int | None = None
+
+
 class MediaDetails(MediaResult):
     """Include current metadata and visible relatives for all supported media kinds."""
 
@@ -803,6 +835,39 @@ class MediaDetails(MediaResult):
         default=None,
         description="Reading metadata task with `state` (`pending` or `error`) and "
         "nullable `error` code; null when no task exists, omitted for video items.",
+    )
+
+
+class DownloadErrorPage(Result):
+    """Describe a character slice of a stored downloader error."""
+
+    data: str
+    total: int
+    offset: int
+    next_offset: int | None
+
+
+class DownloadTaskDetails(Result):
+    """Report one stored task without source URLs, paths or driver settings."""
+
+    id: int
+    name: str
+    downloader_id: int
+    state: DownloadState
+    raw_state: str | None
+    error_kind: OfflineDownloadErrorKind | None
+    error: DownloadErrorPage | None
+    percentage: float | None = Field(description="Progress from 0 to 100, if known.")
+    completed_size: int | None
+    total_size: int | None
+    dl_speed: int | None
+    up_speed: int | None
+    transfer_lib_id: int | None
+    completed_at: str | None
+    updated_at: str | None
+    actions: list[TaskAction] = Field(
+        description="Actions available for review. Executing a change still "
+        "requires confirmation and a read-write token."
     )
 
 

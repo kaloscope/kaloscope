@@ -73,7 +73,7 @@ from app.services.subscription_intent import (
     revised_subscription_plan,
     subscription_intent,
 )
-from app.utils.json import dumps, loads
+from app.utils.json import dumps, json_digest, loads
 
 
 @cache
@@ -183,6 +183,35 @@ def _planned_call(name: str, arguments: dict) -> ChatCompletionMessageFunctionTo
             "function": {"name": name, "arguments": dumps(arguments).decode()},
         }
     )
+
+
+def _invalid_call_key(name: str, arguments: str, result: dict) -> str | None:
+    """Identify a failed tool request that needs a change of input.
+
+    Args:
+        name: Tool requested by the model.
+        arguments: Raw arguments before validation.
+        result: Tool outcome without the per-call identifier.
+
+    Returns:
+        A digest independent of JSON key order and formatting. Return `None`
+        for progress, transient failures, and requests that may recover a receipt.
+    """
+    if result["ok"] or result["error"]["code"] not in {
+        ErrorCode.BAD_REQUEST,
+        ErrorCode.ASSISTANT_RESULT_LIMIT,
+    }:
+        return None
+    try:
+        parsed = loads(arguments)
+        if isinstance(parsed, dict) and (
+            "request_id" in parsed or "operation_id" in parsed
+        ):
+            return None
+        return json_digest([name, parsed, result["error"]])
+    except (ValueError, TypeError):
+        # invalid JSON and deeply nested arguments can still repeat verbatim
+        return json_digest([name, arguments, result["error"], "raw"])
 
 
 def allow_answer_tool(name: str, subscription: bool = False) -> bool:
@@ -673,6 +702,7 @@ class AssistantService:
         canvas_snapshot_id = canvas["snapshot_id"] if canvas else None
         tool_count = 0
         finish_requested = False
+        invalid_calls: set[str] = set()
         text_length = 0
         continuation = []
 
@@ -1024,6 +1054,7 @@ class AssistantService:
             follow_up = None
             subscription_review = None
             question_call = None
+            invalid_batch = []
             for call in calls:
                 info = {"id": uuid4().hex, "name": call.function.name}
                 yield AssistantEvent(event="tool_start", data=info)
@@ -1100,6 +1131,10 @@ class AssistantService:
                             else {}
                         ),
                     )
+                if key := _invalid_call_key(
+                    call.function.name, call.function.arguments, result
+                ):
+                    invalid_batch.append(key)
                 if (
                     canvas
                     and result["ok"]
@@ -1526,6 +1561,13 @@ class AssistantService:
                 )
                 return
 
+            # allow a correction, then use the normal tools-free final round
+            if len(invalid_batch) != len(calls):
+                invalid_calls.clear()
+            elif invalid_calls.issuperset(invalid_batch):
+                finish_requested = True
+            else:
+                invalid_calls.update(invalid_batch)
             schemas = catalog.trim_for_canvas(schemas, has_canvas=canvas is not None)
 
         raise KaloscopeException(ErrorCode.AI_ASSISTANT_LIMIT)

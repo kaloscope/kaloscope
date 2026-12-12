@@ -380,6 +380,29 @@ def test_child_order(tmp_path):
     asyncio.run(run())
 
 
+def test_long_episode_title(tmp_path):
+    async def run():
+        async with media(tmp_path) as data:
+            item = await MediaItem.get(parent=data.show, episode=1)
+            title = "长标题" * 80
+            filename = "剧集" * 120 + ".mkv"
+            await MediaItem.filter(id=item.id).update(title=title, name=filename)
+
+            result = await call(
+                "get_media_item",
+                {"item_id": data.show.id, "section": "children", "limit": 1},
+            )
+
+            assert result["ok"], result
+            page = result["data"]
+            (row,) = page["data"]
+            assert (row["id"], row["season"], row["episode"]) == (item.id, 1, 1)
+            assert (row["title"], row["name"]) == (title, filename)
+            assert page["season_coverage"][0]["indexed_count"] == 12
+
+    asyncio.run(run())
+
+
 def test_season_coverage(tmp_path):
     async def run():
         async with application() as app:
@@ -416,8 +439,14 @@ def test_season_coverage(tmp_path):
             args = {"item_id": show.id, "section": "children", "offset": 3, "limit": 1}
             page = await call("get_media_item", args, user)
             external = await mcp_call(app, "get_media_item", {"item_id": show.id})
+            paged = await mcp_call(
+                app,
+                "list_media_children",
+                {"item_id": show.id, "offset": 3, "limit": 1},
+            )
 
             first, second = external["structuredContent"]["season_coverage"]
+            assert paged["structuredContent"] == page["data"]
             assert page["data"]["season_coverage"] == [first]
             assert first == {
                 "season": 1,
@@ -432,6 +461,41 @@ def test_season_coverage(tmp_path):
             assert second["season"] == 2
             assert second["first_episode"] == second["last_episode"] == 17
             assert second["gaps"] == second["multiple_files"] == []
+
+            filters = {"item_id": show.id, "season": 1, "limit": 7}
+            episodes = []
+            while True:
+                response = await mcp_call(app, "list_media_children", filters)
+                data = response["structuredContent"]
+                assert data["total"] == 25
+                assert data["season_coverage"] == [first]
+                assert data["offset"] == len(episodes)
+                assert all(row["season"] == 1 for row in data["data"])
+                episodes.extend(row["episode"] for row in data["data"])
+                if data["next_offset"] is None:
+                    break
+                filters["offset"] = data["next_offset"]
+            assert episodes == [
+                0,
+                1,
+                2,
+                *range(4, 11),
+                *range(10, 17),
+                *range(18, 25),
+                None,
+            ]
+
+            for season, expected in [(0, [3]), (3, [])]:
+                result = await mcp_call(
+                    app, "list_media_children", {"item_id": show.id, "season": season}
+                )
+                facts = result["structuredContent"]
+                assert [row["episode"] for row in facts["data"]] == expected
+                assert facts["next_offset"] is None
+                assert "season_coverage" not in facts
+
+            with pytest.raises(ForbiddenException):
+                await mcp_call(app, "list_media_children", filters, token="reader")
 
     asyncio.run(run())
 

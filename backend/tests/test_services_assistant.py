@@ -1234,6 +1234,98 @@ def test_reused_upstream_id(monkeypatch):
     assert requests[2]["messages"][-1]["tool_call_id"] == "call-one"
 
 
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ('{"item_id":1,"section":"bad"}', '{ "section": "bad", "item_id": 1 }'),
+        ("{broken", "{broken"),
+    ],
+)
+def test_repeated_invalid_call(monkeypatch, arguments):
+    requests = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        if len(requests) <= 2:
+            call = call_delta("get_media_item", arguments[len(requests) - 1])
+            return response(
+                [chunk({"role": "assistant", "tool_calls": [call]}, "tool_calls")]
+            )
+        return response([chunk({"role": "assistant", "content": "未能读取"}, "stop")])
+
+    configure(monkeypatch, handler)
+    events = asyncio.run(collect())
+
+    assert requests[-1].get("tool_choice") == "none"
+    assert "tools" not in requests[-1]
+    assert "tools" in requests[1]
+    assert [e.data["error"]["code"] for e in events if e.event == "tool_result"] == [
+        "bad_request",
+        "bad_request",
+    ]
+    assert events[-1].event == "done"
+    assert events[-1].data["tool_calls"] == 2
+
+
+@pytest.mark.parametrize(
+    ("batches", "finish_only"),
+    [
+        ([["bad"], ["changed"]], False),
+        ([["bad"], ["new_page"]], False),
+        ([["bad"], ["large"]], False),
+        ([["large"], ["large"]], True),
+        ([["bad"], ["bad", "status"], ["bad"]], False),
+        ([["bad", "large"], ["large", "bad"]], True),
+        ([["timeout"], ["timeout"]], False),
+        ([["status"], ["status"]], False),
+        ([["receipt"], ["receipt"]], False),
+        ([["operation"], ["operation"]], False),
+    ],
+)
+def test_tool_progress(monkeypatch, batches, finish_only):
+    requests = []
+    attempts = {
+        "bad": ("get_download_task", {"task_id": 1}, "bad_request"),
+        "changed": ("get_download_task", {"task_id": 2}, "bad_request"),
+        "new_page": ("get_download_task", {"task_id": 1, "offset": 5}, "bad_request"),
+        "large": ("get_download_task", {"task_id": 1}, "assistant_result_limit"),
+        "timeout": ("get_download_task", {"task_id": 1}, "ai_timeout"),
+        "status": ("get_download_task", {"task_id": 1}, None),
+        "receipt": ("create_download_task", {"request_id": "prior"}, "bad_request"),
+        "operation": ("get_plan_replacement", {"operation_id": "prior"}, "bad_request"),
+    }
+    results = []
+
+    def handler(request):
+        requests.append(json.loads(request.content))
+        if len(requests) > len(batches):
+            return response([chunk({"role": "assistant", "content": "Done"}, "stop")])
+        calls = []
+        for i, key in enumerate(batches[len(requests) - 1]):
+            name, args, error = attempts[key]
+            calls.append(call_delta(name, json.dumps(args), id=f"call-{i}", index=i))
+            results.append(
+                {"ok": False, "error": {"code": error, "guidance": "Check inputs"}}
+                if error
+                else {"ok": True, "data": {"id": 1, "state": "downloading"}}
+            )
+        return response(
+            [chunk({"role": "assistant", "tool_calls": calls}, "tool_calls")]
+        )
+
+    configure(monkeypatch, handler)
+    execute = AsyncMock(side_effect=lambda *args, **kwargs: results.pop(0))
+    monkeypatch.setattr(service, "execute_tool", execute)
+
+    events = asyncio.run(collect())
+
+    assert events[-1].event == "done"
+    assert execute.await_count == sum(map(len, batches))
+    assert (requests[-1].get("tool_choice") == "none") is finish_only
+    assert bool(requests[-1].get("tools")) is not finish_only
+
+
 def test_deadline(monkeypatch):
     monkeypatch.setattr(service, "TURN_TIMEOUT", 1)
     upstream = response([chunk({"role": "assistant", "content": "partial"})], wait=True)

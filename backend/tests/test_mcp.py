@@ -242,8 +242,10 @@ def test_catalog():
                 "list_media_libraries",
                 "list_media_items",
                 "get_media_item",
+                "list_media_children",
                 "get_watch_progress",
                 "list_download_tasks",
+                "get_download_task",
                 "list_workflow_jobs",
                 "list_ai_providers",
                 "get_personal_preferences",
@@ -542,8 +544,6 @@ def test_declarative_grants():
             return "nope"
 
     for name, grant in DOWNLOAD_GRANTS.items():
-        if name == "get_download_task":
-            continue
         registered = server._grants[name]
         assert (registered == "write") is grant.read_write
 
@@ -1105,7 +1105,15 @@ def test_concurrent_accounts():
         ("list_media_items", {"library_id": True}),
         ("list_media_items", {"page_size": 101}),
         ("get_media_item", {"item_id": 0}),
+        ("list_media_children", {"item_id": 1, "season": -1}),
+        ("list_media_children", {"item_id": 1, "season": True}),
+        ("list_media_children", {"item_id": 1, "offset": -1}),
+        ("list_media_children", {"item_id": 1, "limit": 101}),
+        ("list_media_children", {"item_id": 2**53}),
         ("get_watch_progress", {"item_id": True}),
+        ("get_download_task", {"task_id": True}),
+        ("get_download_task", {"task_id": 1, "limit": 2001}),
+        ("get_download_task", {"task_id": 1, "offset": -1}),
         ("list_download_tasks", {"state": "unknown"}),
         ("list_download_tasks", {"page_num": 0}),
         ("list_workflow_jobs", {"trigger": "unknown"}),
@@ -1276,14 +1284,17 @@ def test_inaccessible_media(tmp_path, parent_state):
             )
             for item in (parent, child):
                 details = await call(app, "get_media_item", {"item_id": item.id})
+                children = await call(app, "list_media_children", {"item_id": item.id})
                 page = await call(app, "list_media_items", {"path": item.path})
                 if item == parent and parent_state == "foreign":
                     assert details["structuredContent"]["id"] == parent.id
+                    assert children["structuredContent"]["data"] == []
                     assert [
                         row["id"] for row in page["structuredContent"]["items"]
                     ] == [parent.id]
                 else:
                     assert details["isError"]
+                    assert children["isError"]
                     assert page["structuredContent"]["items"] == []
 
     asyncio.run(run())
@@ -1406,6 +1417,35 @@ methods:
             before = await DownloadTask.all().values()
             with pytest.raises(ForbiddenException):
                 await call(app, "list_download_tasks", token="reader")
+            with pytest.raises(ForbiddenException):
+                await call(
+                    app, "get_download_task", {"task_id": task.id}, token="reader"
+                )
+
+            detail = await call(
+                app, "get_download_task", {"task_id": task.id, "limit": 10}
+            )
+            status = detail["structuredContent"]
+            assert status["id"] == task.id and status["state"] == "error"
+            assert status["error_kind"] == error_kind
+            assert status["error"] == {
+                "data": "Connection",
+                "offset": 0,
+                "total": len(task.error_msg),
+                "next_offset": 10,
+            }
+            assert (
+                not {"config", "magnet_link", "files", "dir", "error_msg"}
+                & status.keys()
+            )
+            assert "private-" not in str(detail)
+            tail = await call(
+                app, "get_download_task", {"task_id": task.id, "offset": 10}
+            )
+            assert tail["structuredContent"]["error"]["data"] == " unavailable"
+            assert tail["structuredContent"]["error"]["next_offset"] is None
+            missing = await call(app, "get_download_task", {"task_id": task.id + 1})
+            assert missing["isError"] and "not found" in missing["content"][0]["text"]
             result = await call(
                 app,
                 "list_download_tasks",

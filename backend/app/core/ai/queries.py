@@ -705,19 +705,23 @@ async def media_items(query: MediaQuery, user: UserInfo) -> dict:
     }
 
 
-async def _child_facts(item_id: int, library_id: int) -> list[dict]:
+async def _child_facts(
+    item_id: int, library_id: int, season: int | None = None
+) -> list[dict]:
     """Load only the index fields used by assistant child pages and samples.
 
     Args:
         item_id: Already authorized parent item.
         library_id: Library obtained from that parent.
+        season: Restrict to this season, including `0` for specials.
 
     Returns:
         Visible children in the same Unicode-aware order as the summary.
     """
-    rows = await MediaItemService.visible_children(item_id, library_id).values(
-        *MEDIA_FIELDS
-    )
+    query = MediaItemService.visible_children(item_id, library_id)
+    if season is not None:
+        query = query.filter(season=season)
+    rows = await query.values(*MEDIA_FIELDS)
     rows.sort(key=_child_order)
     return rows
 
@@ -760,6 +764,55 @@ def season_coverage(children: list[dict]) -> list[dict]:
     return coverage
 
 
+async def media_children(
+    item_id: int,
+    offset: int,
+    limit: int,
+    user: UserInfo,
+    *,
+    season: int | None = None,
+) -> dict:
+    """Page indexed children without reading their metadata files.
+
+    Args:
+        item_id: Parent media item ID.
+        offset: Zero-based position within the filtered children.
+        limit: Maximum number of records to return.
+        user: Account whose library permissions apply.
+        season: Optional season number. Use `0` for specials.
+
+    Returns:
+        Compact child records with a continuation offset and observed season
+        coverage based on all visible episodes for seasons represented here.
+
+    Raises:
+        NotFoundException: If the item or its visible parent is missing.
+        ForbiddenException: If the library is inaccessible.
+    """
+    item = await MediaItemService.get_accessible(item_id, user)
+    children = await _child_facts(item_id, item.lib_id, season)
+    # keep the projected rows intact because generic summaries can drop their IDs
+    rows = children[offset : offset + limit]
+    page = {
+        "item_id": item_id,
+        "library_id": item.lib_id,
+        "section": "children",
+        "data": rows,
+        "total": len(children),
+        "offset": offset,
+        "next_offset": offset + limit if offset + limit < len(children) else None,
+    }
+    if item.lib.lib_type == LibType.TV_SHOW and rows:
+        seasons = {row["season"] for row in rows}
+        coverage = [
+            row for row in season_coverage(children) if row["season"] in seasons
+        ]
+        if coverage:
+            page["season_coverage"] = coverage[:CHILD_SAMPLE]
+            page["omitted_seasons_on_page"] = max(0, len(coverage) - CHILD_SAMPLE)
+    return page
+
+
 async def media_item_details(
     item_id: int,
     section: Literal["summary", "metadata", "children"],
@@ -788,23 +841,7 @@ async def media_item_details(
         ForbiddenException: If the item's library is not accessible.
     """
     if section == "children":
-        item = await MediaItemService.get_accessible(item_id, user)
-        children = await _child_facts(item_id, item.lib_id)
-        page = value_page(children, offset, limit)
-        if item.lib.lib_type == LibType.TV_SHOW and page["data"]:
-            seasons = {row["season"] for row in page["data"]}
-            coverage = [
-                row for row in season_coverage(children) if row["season"] in seasons
-            ]
-            if coverage:
-                page["season_coverage"] = coverage[:CHILD_SAMPLE]
-                page["omitted_seasons_on_page"] = max(0, len(coverage) - CHILD_SAMPLE)
-        return {
-            "item_id": item_id,
-            "library_id": item.lib_id,
-            "section": section,
-            **page,
-        }
+        return await media_children(item_id, offset, limit, user)
 
     details = await MediaItemService.get_details(item_id, user, include_children=False)
     base = {"item_id": item_id, "library_id": details["lib"]["id"], "section": section}
