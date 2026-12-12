@@ -654,18 +654,77 @@ class UserHistoryService(BaseService[UserHistory], model=UserHistory):
 
     @classmethod
     async def watch_progress(
-        cls, user: UserInfo, *, item_id: int | None = None, keyword: str | None = None
+        cls,
+        user: UserInfo,
+        *,
+        item_id: int | None = None,
+        keyword: str | None = None,
+        library_id: int | None = None,
+        season: int | None = None,
+        episode: int | None = None,
+        offset: int = 0,
     ) -> dict[str, Any]:
-        """Read the caller's latest retained video position without cleaning history.
+        """Read one retained video position, starting with the most recent.
 
         Args:
             user: Authenticated administrator whose own history is queried.
             item_id: Optional movie, show or episode ID. A show includes its episodes.
             keyword: Optional substring of the item or parent title or filename.
+            library_id: Optional owning library ID.
+            season: Optional TV season, including zero for specials.
+            episode: Optional TV episode number.
+            offset: Number of newer matching records to skip.
 
         Returns:
-            Recording status and the newest matching position, or a null position
-            when recording is disabled or no visible retained entry matches.
+            Recording status and one matching position, or a null position when
+            recording is disabled or no visible retained entry matches.
+
+        Raises:
+            ForbiddenException: If the caller is not an administrator.
+        """
+        page = await cls.watch_history(
+            user,
+            item_id=item_id,
+            keyword=keyword,
+            library_id=library_id,
+            season=season,
+            episode=episode,
+            offset=offset,
+            limit=1,
+        )
+        return {
+            "enabled": page["enabled"],
+            "progress": page["items"][0] if page["items"] else None,
+        }
+
+    @classmethod
+    async def watch_history(
+        cls,
+        user: UserInfo,
+        *,
+        item_id: int | None = None,
+        keyword: str | None = None,
+        library_id: int | None = None,
+        season: int | None = None,
+        episode: int | None = None,
+        offset: int = 0,
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        """Page saved video positions without cleaning or modifying history.
+
+        Args:
+            user: Administrator whose own records are queried.
+            item_id: Optional video or show ID, including the show's children.
+            keyword: Optional title or filename substring on the video or show.
+            library_id: Optional owning library ID.
+            season: Optional TV season, including zero for specials.
+            episode: Optional episode number across the selected seasons.
+            offset: Number of newer matching records to skip.
+            limit: Maximum number of positions requested by the caller.
+
+        Returns:
+            Retention status, positions ordered by descending update time and
+            history ID, and a continuation offset when another record exists.
 
         Raises:
             ForbiddenException: If the caller is not an administrator.
@@ -673,10 +732,17 @@ class UserHistoryService(BaseService[UserHistory], model=UserHistory):
         if user.role != UserRole.ADMIN:
             raise ForbiddenException(ErrorCode.PERMISSION_DENIED)
 
-        items = MediaItem.filter(
-            MediaItemService.visible_filter(),
-            lib__lib_type__in=[LibType.MOVIE, LibType.TV_SHOW],
-        )
+        items = MediaItem.filter(MediaItemService.visible_filter())
+        if season is None and episode is None:
+            items = items.filter(lib__lib_type__in=[LibType.MOVIE, LibType.TV_SHOW])
+        else:
+            items = items.filter(lib__lib_type=LibType.TV_SHOW, parent_id__isnull=False)
+            if season is not None:
+                items = items.filter(season=season)
+            if episode is not None:
+                items = items.filter(episode=episode)
+        if library_id is not None:
+            items = items.filter(lib_id=library_id)
         if item_id is not None:
             items = items.filter(Q(id=item_id) | Q(parent_id=item_id))
         if keyword:
@@ -690,36 +756,69 @@ class UserHistoryService(BaseService[UserHistory], model=UserHistory):
         # keep preferences, history and item identity in the same read snapshot
         async with in_transaction():
             days = await cls.retention_days(user.id, HistoryType.VIDEO)
+            page = {
+                "enabled": days != 0,
+                "items": [],
+                "offset": offset,
+                "next_offset": None,
+            }
             if days == 0:
-                return {"enabled": False, "progress": None}
-            rows = UserHistory.filter(
-                user_id=user.id,
-                rel_type=HistoryType.VIDEO,
-                rel_id__in=Subquery(items.values("id")),
-            )
+                return page
+            rows = UserHistory.filter(user_id=user.id, rel_type=HistoryType.VIDEO)
             if (cutoff := cls._retention_cutoff(days)) is not None:
                 rows = rows.filter(updated_at__gte=cutoff)
-            entry = await rows.order_by("-updated_at", "-id").first()
-            if entry is None:
-                return {"enabled": True, "progress": None}
-            item = await MediaItemService.get_accessible(entry.rel_id, user)
-            return {
-                "enabled": True,
-                "progress": {
-                    "item_id": item.id,
-                    "library_id": item.lib_id,
-                    "parent_id": item.parent_id,
-                    "series_title": (item.parent.title or item.parent.name)
-                    if item.parent_id is not None
-                    else None,
-                    "title": item.title or item.name,
-                    "season": item.season,
-                    "episode": item.episode,
-                    "position_seconds": entry.position,
-                    "percentage": entry.percentage,
-                    "updated_at": entry.updated_at,
-                },
-            }
+            # use indexed item and parent IDs directly for a known video or show
+            candidates = items
+            if item_id is None:
+                # limit title searches to retained videos and avoid date sorts
+                watched = rows.order_by("id").values("rel_id")
+                candidates = candidates.filter(id__in=Subquery(watched))
+            entries = await (
+                rows.filter(rel_id__in=Subquery(candidates.order_by("id").values("id")))
+                .order_by("-updated_at", "-id")
+                .offset(offset)
+                .limit(limit + 1)
+                .values("rel_id", "position", "percentage", "updated_at")
+            )
+            if not entries:
+                return page
+            if len(entries) > limit:
+                page["next_offset"] = offset + limit
+                entries.pop()
+
+            # project only the requested identities, including their visible parents
+            videos = await items.filter(
+                id__in=[row["rel_id"] for row in entries]
+            ).values(
+                "id",
+                "lib_id",
+                "parent_id",
+                "title",
+                "name",
+                "season",
+                "episode",
+                "parent__title",
+                "parent__name",
+            )
+            by_id = {item["id"]: item for item in videos}
+
+        for entry in entries:
+            item = by_id[entry["rel_id"]]
+            page["items"].append(
+                {
+                    "item_id": item["id"],
+                    "library_id": item["lib_id"],
+                    "parent_id": item["parent_id"],
+                    "series_title": item["parent__title"] or item["parent__name"],
+                    "title": item["title"] or item["name"],
+                    "season": item["season"],
+                    "episode": item["episode"],
+                    "position_seconds": entry["position"],
+                    "percentage": entry["percentage"],
+                    "updated_at": entry["updated_at"],
+                }
+            )
+        return page
 
     @staticmethod
     def _retention_cutoff(days: int) -> datetime | None:

@@ -243,6 +243,59 @@ def test_progress(tmp_path, monkeypatch, visible):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(
+    ("target", "number", "percentage"),
+    [("第一季第八集", 8, 32), ("第一季最近一次", 9, 61)],
+    ids=["episode", "season"],
+)
+def test_earlier_progress(tmp_path, monkeypatch, target, number, percentage):
+    async def run():
+        async with library_session(tmp_path, monkeypatch) as (_, user, other, ask):
+            lib = await MediaLib.create(
+                name="海外剧集",
+                dir=str(tmp_path / "archive"),
+                lib_type="tv_show",
+                priority=2,
+            )
+            show, _ = await series(lib, second=(8,))
+            for season, episode, progress in ((1, 8, 32), (1, 9, 61), (2, 8, 93)):
+                item = await MediaItem.get(parent=show, season=season, episode=episode)
+                await UserHistory.create(
+                    user_id=user.id,
+                    rel_type="video",
+                    rel_id=item.id,
+                    percentage=progress,
+                )
+
+            unrelated = await MediaItem.create(
+                lib=other, dir=other.dir, path=f"{other.dir}/Tide", name="Tide"
+            )
+            await UserHistory.create(
+                user_id=user.id, rel_type="video", rel_id=unrelated.id, percentage=17
+            )
+
+            tools, text = await ask(
+                DASHBOARD,
+                "earlier",
+                f"《Lantern》{target}我看到了百分之几？只查观看记录，不播放。"
+                '只返回 JSON 对象，两个字段分别是 "集号" 和 "进度"。'
+                '用 SxxExx 表示 "集号" 的值，"进度" 的值是百分数的数值。',
+            )
+
+            assert any(
+                name == "get_watch_progress"
+                and (row := data["progress"])
+                and row["parent_id"] == show.id
+                and (row["season"], row["episode"], row["percentage"])
+                == (1, number, percentage)
+                for name, data in tools
+            )
+            reply = loads(text[text.index("{") : text.rindex("}") + 1])
+            assert reply == {"集号": f"S01E{number:02}", "进度": percentage}
+
+    asyncio.run(run())
+
+
 async def plan_task(lib, **overrides):
     """Record a plan check that produced one completed episode download.
 

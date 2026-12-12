@@ -110,6 +110,7 @@ from app.models.mcp_results import (
     ScheduleReviewResult,
     SeasonAudit,
     TaskActionReviewResult,
+    WatchHistoryPage,
     WatchProgressResult,
     WorkflowDetails,
     WorkflowDraftResult,
@@ -171,6 +172,52 @@ from app.utils.json import dumps, loads
 
 _CallableT = TypeVar("_CallableT", bound=Callable[..., Any])
 _ResourceID = Annotated[int, Field(gt=0, strict=True)]
+_WatchItem = Annotated[
+    _ResourceID | None,
+    Field(
+        le=2**53 - 1,
+        description="Movie, show or episode ID. A show includes its episodes.",
+    ),
+]
+_WatchKeyword = Annotated[
+    str | None,
+    Field(
+        min_length=1,
+        max_length=255,
+        description="Title or filename substring for the video or show.",
+    ),
+]
+_WatchLibrary = Annotated[
+    _ResourceID | None,
+    Field(le=2**53 - 1, description="Restrict matches to this library ID."),
+]
+_WatchSeason = Annotated[
+    int | None,
+    Field(
+        ge=0,
+        le=2**53 - 1,
+        strict=True,
+        description="TV season number, including 0 for specials.",
+    ),
+]
+_WatchEpisode = Annotated[
+    int | None,
+    Field(
+        ge=0,
+        le=2**53 - 1,
+        strict=True,
+        description="Episode number. Include season to distinguish repeats.",
+    ),
+]
+_WatchOffset = Annotated[
+    int,
+    Field(
+        ge=0,
+        le=2**53 - 1,
+        strict=True,
+        description="Skip this many newer matching positions.",
+    ),
+]
 _PageNumber = Annotated[
     int, Field(ge=1, strict=True, description="One-based page number; starts at 1.")
 ]
@@ -304,7 +351,7 @@ class ScopedMCPServer(MCPServer):
         meta: dict[str, Any] | None = None,
         structured_output: bool | None = None,
     ) -> None:
-        """Register a tool while rejecting duplicate names before updating grants.
+        """Register a unique tool and advertise only its declared arguments.
 
         Args:
             fn: Callable to register as a tool.
@@ -335,6 +382,9 @@ class ScopedMCPServer(MCPServer):
             meta=meta,
             structured_output=structured_output,
         )
+        tool = self._tool_manager.get_tool(tool_name)
+        assert tool is not None
+        tool.parameters["additionalProperties"] = False
 
     def remove_tool(self, name: str) -> None:
         """Remove a registered tool and revoke its server-owned grant.
@@ -474,7 +524,7 @@ class ScopedMCPServer(MCPServer):
     async def call_tool(
         self, name: str, arguments: dict[str, Any], context: Context | None = None
     ) -> CallToolResult | InputRequiredResult:
-        """Check the tool registry and verified grant before dispatching a call.
+        """Check grants and reject undeclared arguments before dispatching a call.
 
         Args:
             name: Tool name requested by the client.
@@ -485,7 +535,8 @@ class ScopedMCPServer(MCPServer):
             Validated SDK tool result.
 
         Raises:
-            ToolError: If the tool lacks a registered grant or the token cannot use it.
+            ToolError: If the tool is unavailable, access is denied or an
+                undeclared top-level argument would be silently ignored.
         """
         user = _user(context)
         grant = self._grants.get(name)
@@ -495,6 +546,16 @@ class ScopedMCPServer(MCPServer):
             raise ToolError(
                 "This MCP access token only permits read-only tools. "
                 "Use a read-write token for write operations."
+            )
+        tool = self._tool_manager.get_tool(name)
+        if tool is None:
+            raise ToolError("This tool is unavailable.")
+        fields = tool.parameters.get("properties", {})
+        if not arguments.keys() <= fields.keys():
+            # the SDK otherwise drops unknown filters and even invented dry-run flags
+            raise ToolError(
+                "Remove extra arguments. Allowed top-level fields: "
+                + (", ".join(fields) or "none")
             )
         return await super().call_tool(name, arguments, context)
 
@@ -1765,41 +1826,96 @@ def create_server() -> MCPServer:
     @server.tool(
         access="read",
         description=(
-            "Read the authenticated account's most recent matching video progress "
-            "without starting playback."
+            "Read the authenticated account's saved video position, newest first. "
+            "Use list_watch_history for multiple videos. Does not start playback."
         ),
     )
     async def get_watch_progress(
         ctx: Context,
-        item_id: Annotated[
-            _ResourceID | None,
-            Field(
-                description="Movie, show or episode ID. A show includes its episodes."
-            ),
-        ] = None,
-        keyword: Annotated[
-            str | None,
-            Field(
-                min_length=1,
-                max_length=255,
-                description="Title or filename substring for the video or show.",
-            ),
-        ] = None,
+        item_id: _WatchItem = None,
+        keyword: _WatchKeyword = None,
+        library_id: _WatchLibrary = None,
+        season: _WatchSeason = None,
+        episode: _WatchEpisode = None,
+        offset: _WatchOffset = 0,
     ) -> WatchProgressResult:
-        """Read the token owner's latest retained video position.
+        """Read one retained video position owned by the token user.
 
         Args:
             ctx: Authenticated account context.
             item_id: Optional item or series ID.
             keyword: Optional title or filename filter applied alongside the ID.
+            library_id: Optional owning library ID.
+            season: Optional season, including zero for specials.
+            episode: Optional episode number.
+            offset: Number of newer matches to skip.
 
         Returns:
-            History availability and the most recent matching position.
+            History availability and the selected matching position.
         """
         return WatchProgressResult.model_validate(
             await _read(
                 UserHistoryService.watch_progress(
-                    _user(ctx), item_id=item_id, keyword=keyword
+                    _user(ctx),
+                    item_id=item_id,
+                    keyword=keyword,
+                    library_id=library_id,
+                    season=season,
+                    episode=episode,
+                    offset=offset,
+                )
+            )
+        )
+
+    @server.tool(
+        access="read",
+        description=(
+            "Page the authenticated account's retained video positions, newest first. "
+            "These records do not establish playback events or earlier completions. "
+            "Keep filters fixed when following next_offset."
+        ),
+    )
+    async def list_watch_history(
+        ctx: Context,
+        item_id: _WatchItem = None,
+        keyword: _WatchKeyword = None,
+        library_id: _WatchLibrary = None,
+        season: _WatchSeason = None,
+        episode: _WatchEpisode = None,
+        offset: _WatchOffset = 0,
+        limit: Annotated[
+            int,
+            Field(
+                ge=1, le=100, strict=True, description="Positions per page, 1 to 100."
+            ),
+        ] = 20,
+    ) -> WatchHistoryPage:
+        """Read a page of retained positions for visible videos.
+
+        Args:
+            ctx: Authenticated account context.
+            item_id: Optional video or show ID.
+            keyword: Optional title or filename substring.
+            library_id: Optional owning library ID.
+            season: Optional TV season, including zero for specials.
+            episode: Optional episode number.
+            offset: Number of newer matching positions to skip.
+            limit: Maximum number of positions in this page.
+
+        Returns:
+            Recording status, matching positions and a continuation offset.
+        """
+        return WatchHistoryPage.model_validate(
+            await _read(
+                UserHistoryService.watch_history(
+                    _user(ctx),
+                    item_id=item_id,
+                    keyword=keyword,
+                    library_id=library_id,
+                    season=season,
+                    episode=episode,
+                    offset=offset,
+                    limit=limit,
                 )
             )
         )

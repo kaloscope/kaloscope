@@ -16,6 +16,7 @@ from app.models.flow import FlowGraph, FlowTrigger, GraphCategory, GraphState
 from app.models.media import MediaItem, MediaLib, MediaQuery
 from app.models.user import Permissions, User, UserHistory, UserInfo, UserRole
 from app.services.media import MediaItemService
+from app.services.user import UserHistoryService
 from tests.agent_metrics import measure_reads
 from tests.helpers import memory_db
 from tests.test_mcp import application
@@ -833,6 +834,129 @@ def test_watch_progress(tmp_path):
             assert await UserHistory.all().count() == 3
 
     asyncio.run(run())
+
+
+def test_watch_history(tmp_path):
+    async def run():
+        async with application() as app:
+            admin = app.shared_ctx.sessions["admin"]
+            reader = app.shared_ctx.sessions["reader"]
+            main, archive, movies = [
+                await MediaLib.create(
+                    name=name,
+                    dir=str(tmp_path / name),
+                    priority=priority,
+                    lib_type="movie" if name == "films" else "tv_show",
+                )
+                for priority, name in enumerate(("main", "archive", "films"), 1)
+            ]
+            series = await MediaItem.create(
+                lib=main,
+                dir=main.dir,
+                name="Series",
+                title="Lantern",
+                path=f"{main.dir}/Series",
+            )
+            records = []
+            for i, (lib, parent, season, number) in enumerate(
+                [
+                    (main, series, 0, 0),
+                    (main, series, 1, 8),
+                    (main, series, 1, 9),
+                    (main, series, 2, 8),
+                    (archive, None, None, None),
+                    (movies, None, 1, 8),
+                    (archive, series, 1, 8),
+                ]
+            ):
+                item = await MediaItem.create(
+                    lib=lib,
+                    parent=parent,
+                    dir=lib.dir,
+                    name=f"saved-{i}.mkv" if parent else "Lantern",
+                    path=f"{lib.dir}/{i}",
+                    season=season,
+                    episode=number,
+                )
+                await UserHistory.create(
+                    user_id=admin.id, rel_type="video", rel_id=item.id, percentage=i
+                )
+                records.append(item.id)
+            await UserHistory.create(
+                user_id=reader.id, rel_type="video", rel_id=records[1], percentage=99
+            )
+            await UserHistory.all().update(updated_at=timezone.now())
+
+            name = "get_watch_progress"
+            for filters, expected in (
+                ({"library_id": main.id}, 3),
+                ({"item_id": series.id, "season": 1}, 2),
+                ({"season": 1, "episode": 8}, 1),
+                ({"episode": 8, "offset": 1}, 1),
+                ({"season": 0, "episode": 0}, 0),
+                ({"offset": 1}, 4),
+                ({"library_id": movies.id}, 5),
+            ):
+                params = {"keyword": "lantern", **filters}
+                result = (await call(name, params, admin))["data"]
+                assert result["progress"]["item_id"] == records[expected]
+                assert result["progress"]["percentage"] == expected
+                assert (await mcp_call(app, name, params))[
+                    "structuredContent"
+                ] == result
+            missing = await call(name, {"item_id": series.id, "episode": 42}, admin)
+            assert missing["data"] == {"enabled": True, "progress": None}
+
+            listing = "list_watch_history"
+            filters = {"item_id": series.id, "limit": 2}
+            first = (await mcp_call(app, listing, filters))["structuredContent"]
+            assert (
+                first["enabled"] and first["offset"] == 0 and first["next_offset"] == 2
+            )
+            assert [row["item_id"] for row in first["items"]] == records[3:1:-1]
+            assert all(row["series_title"] == "Lantern" for row in first["items"])
+            assert all(
+                "path" not in row and "user_id" not in row for row in first["items"]
+            )
+            filters["offset"] = first["next_offset"]
+            last = (await mcp_call(app, listing, filters))["structuredContent"]
+            assert last["offset"] == 2 and last["next_offset"] is None
+            assert [row["item_id"] for row in last["items"]] == [records[1], records[0]]
+            async with measure_reads() as stats:
+                page = await UserHistoryService.watch_history(admin, limit=100)
+            assert len(page["items"]) == 6 and 0 < stats["selects"] <= 3
+            with pytest.raises(ForbiddenException):
+                await UserHistoryService.watch_history(reader)
+            await MediaItem.filter(id=series.id).update(visible=False)
+            page = (await mcp_call(app, listing, {"library_id": main.id}))[
+                "structuredContent"
+            ]
+            assert page["items"] == [] and page["next_offset"] is None
+            await UserHistory.all().update(
+                updated_at=timezone.now() - timedelta(days=3)
+            )
+            for days, enabled in ((1, True), (0, False)):
+                await User.filter(id=admin.id).update(
+                    preferences={"watch_records": days}
+                )
+                page = (await mcp_call(app, listing))["structuredContent"]
+                assert page == {
+                    "enabled": enabled,
+                    "items": [],
+                    "offset": 0,
+                    "next_offset": None,
+                }
+            assert await UserHistory.all().count() == 8
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "args", [{"library_id": True}, {"season": -1}, {"episode": "8"}, {"offset": 2**53}]
+)
+def test_watch_filters(args):
+    result = asyncio.run(call("get_watch_progress", args))
+    assert result["error"]["code"] == "bad_request"
 
 
 def test_resources():

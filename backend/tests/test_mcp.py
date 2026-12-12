@@ -245,6 +245,7 @@ def test_catalog():
                 "list_media_children",
                 "get_season_coverage",
                 "get_watch_progress",
+                "list_watch_history",
                 "list_download_tasks",
                 "get_download_task",
                 "list_workflow_jobs",
@@ -368,6 +369,7 @@ def test_catalog():
                 assert (
                     not {"ctx", "token", "url"} & tool.input_schema["properties"].keys()
                 )
+                assert tool.input_schema["additionalProperties"] is False
                 for parameter in tool.input_schema["properties"].values():
                     assert parameter.get("description")
                 for schema in (tool.input_schema, tool.output_schema):
@@ -579,6 +581,13 @@ def test_declarative_grants():
             assert spoofed.annotations.read_only_hint is False
             with pytest.raises(ToolError, match="only permits read-only"):
                 await server.call_tool("spoofed_hint", {}, ro_ctx)
+            with pytest.raises(ToolError, match="only permits read-only"):
+                await server.call_tool("spoofed_hint", {"dry_run": True}, ro_ctx)
+            with pytest.raises(ToolError, match="extra arguments") as rejected:
+                await server.call_tool("spoofed_hint", {"dry_run": "private"}, rw_ctx)
+            assert "dry_run" not in str(rejected.value) and "private" not in str(
+                rejected.value
+            )
 
             server.remove_tool("spoofed_hint")
             assert "spoofed_hint" not in server._grants
@@ -1119,6 +1128,15 @@ def test_concurrent_accounts():
         ("get_season_coverage", {"item_id": 1, "season": 1, "offset": -1}),
         ("get_season_coverage", {"item_id": 1, "season": 1, "limit": 101}),
         ("get_watch_progress", {"item_id": True}),
+        ("get_watch_progress", {"item_id": 2**53}),
+        ("get_watch_progress", {"library_id": 0}),
+        ("get_watch_progress", {"season": True}),
+        ("get_watch_progress", {"episode": -1}),
+        ("get_watch_progress", {"offset": 2**53}),
+        ("list_watch_history", {"offset": -1}),
+        ("list_watch_history", {"limit": 101}),
+        ("list_watch_history", {"episode": "8"}),
+        ("list_watch_history", {"user_id": 1}),
         ("get_download_task", {"task_id": True}),
         ("get_download_task", {"task_id": 1, "limit": 2001}),
         ("get_download_task", {"task_id": 1, "offset": -1}),

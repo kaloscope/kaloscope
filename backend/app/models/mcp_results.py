@@ -637,12 +637,23 @@ class WatchProgress(Result):
 
 
 class WatchProgressResult(Result):
-    """Return the caller's last matching video position, if available."""
+    """Return one of the caller's matching video positions, if available."""
 
     enabled: bool = Field(description="Whether this account retains watch history.")
     progress: WatchProgress | None = Field(
-        description="Newest visible match. Null means no retained position was found."
+        description="Visible match at the requested offset. Null when none was found."
     )
+
+
+class WatchHistoryPage(Result):
+    """Page retained video positions for the authenticated account."""
+
+    enabled: bool = Field(description="Whether this account retains watch history.")
+    items: list[WatchProgress] = Field(
+        description="Saved positions by most recent update, one per saved video."
+    )
+    offset: int = Field(description="Number of newer matching records skipped.")
+    next_offset: int | None = Field(description="Next offset, or null at the end.")
 
 
 class MediaResult(RecordResult):

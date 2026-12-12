@@ -797,6 +797,34 @@ def test_compact_property_names():
     assert tools.compact_schema(schema) == schema
 
 
+def test_compact_defaults():
+    schema = {
+        "type": "object",
+        "additionalProperties": True,
+        "properties": {
+            "offset": {"type": "integer", "minimum": 0, "default": 0},
+            "ordering": {"type": "string", "default": ""},
+            "limit": {"type": "integer", "minimum": 1, "default": 10},
+            "active": {"type": "boolean", "default": False},
+            "strict": {"type": "object", "additionalProperties": False},
+            "map": {"type": "object", "additionalProperties": {"type": "number"}},
+            "default": {"type": "string"},
+        },
+    }
+
+    compact = tools.compact_schema(schema)
+    props = compact["properties"]
+    assert "additionalProperties" not in compact
+    assert props["offset"] == {"type": "integer", "minimum": 0}
+    assert props["ordering"] == {"type": "string"}
+    for name in ("limit", "active", "strict", "map", "default"):
+        assert props[name] == schema["properties"][name]
+    for value in ({}, {"extra": 1}, {"offset": -1}, {"strict": {"x": 1}}):
+        assert Draft202012Validator(compact).is_valid(value) == Draft202012Validator(
+            schema
+        ).is_valid(value)
+
+
 @pytest.mark.parametrize(
     "value", [None, "draft", "published", "unknown", 0, False, [], {}]
 )
