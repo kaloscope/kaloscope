@@ -735,10 +735,13 @@ class AssistantService:
                     {
                         "role": "system",
                         "content": (
-                            "Research the title, overlap and downloader, then call "
-                            "validate_download_plan. It asks release and destination "
-                            "choices together. Use preview defaults, no transfer and "
-                            "no total cap unless requested. Ask separately only "
+                            "Use available tools directly. If plan tools are missing, "
+                            "call discover_actions(downloads). Check the title, "
+                            "overlap, downloader options and search results. "
+                            "Call validate_download_plan with plan.graph_id set to "
+                            "the indexer workflow_id. It asks about releases and "
+                            "destinations together. Use preview defaults, no transfer "
+                            "and no total cap unless requested. Ask separately only "
                             "for a blocker preventing validation."
                             + (
                                 f" Revise {intent.revision['title']!r}. "

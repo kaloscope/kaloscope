@@ -306,6 +306,30 @@ def test_ingestion_after_media(selected):
         )
 
 
+@pytest.mark.parametrize("focus", ["workspace", "batch"])
+def test_plan_recovery(focus):
+    state = catalog.AssistantCatalog(
+        plan_authoring=True,
+        plan_only=True,
+        preparing_download=True,
+        **{focus: True},
+    )
+    schemas = state.on_tool_result(
+        "validate_download_plan",
+        {"ok": False, "error": {"code": "bad_request"}},
+        build=lambda profile: tools.tool_schemas(ADMIN, profile=profile),
+        schemas=tools.tool_schemas(ADMIN, **{focus: True}),
+        answer_only=False,
+        subscription_answer=False,
+        allow_answer_tool=lambda _name, _sub: True,
+    )
+
+    offered = {entry["function"]["name"] for entry in schemas}
+    assert {"validate_download_plan", "get_download_plan_options"} <= offered
+    assert not {"review_media_batch", "review_workspace_change"} & offered
+    assert not state.workspace and not state.batch
+
+
 def test_catalog_profile_immutable():
     allowed = {"review_media_batch"}
     profile = catalog.CatalogProfile(media_change=allowed)

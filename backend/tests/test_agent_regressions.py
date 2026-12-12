@@ -170,13 +170,14 @@ def test_mixed_history():
     asyncio.run(run())
 
 
-async def replay(monkeypatch, batches, preset=None):
+async def replay(monkeypatch, batches, preset=None, *, prompt="Continue"):
     """Run a fixed sequence of reads through real tool dispatch and context assembly.
 
     Args:
         monkeypatch: Scoped SDK transport replacement.
         batches: Requested tools grouped by model round.
         preset: Cloud provider preset or the default local budget.
+        prompt: User request establishing the turn's initial focus.
 
     Returns:
         Actual tool names offered to each provider request, including the last.
@@ -215,7 +216,7 @@ async def replay(monkeypatch, batches, preset=None):
         events = [
             event
             async for event in AssistantService.persistent_stream(
-                chat["id"], request(), user
+                chat["id"], request(prompt=prompt), user
             )
         ]
 
@@ -281,6 +282,114 @@ def test_mixed_reads(monkeypatch, preset):
     assert "validate_download_plan" in catalogs[1]
     assert "review_library_scan" in catalogs[2]
     assert "review_download_task_action" in catalogs[3]
+
+
+@pytest.mark.parametrize("preset", [None, AIProviderPreset.DEEPSEEK])
+def test_subscription_detour(monkeypatch, preset):
+    catalogs = asyncio.run(
+        replay(
+            monkeypatch,
+            [
+                [("discover_actions", {"domain": "workspace"})],
+                [("inspect_workspace", {"topic": "actions"})],
+                [("list_workflows", {"category": "indexer"})],
+            ],
+            preset,
+            prompt="帮我订阅《Lantern》",
+        )
+    )
+
+    assert "inspect_workspace" in catalogs[2]
+    assert {
+        "get_download_plan_options",
+        "search_indexer",
+        "validate_download_plan",
+    } <= catalogs[-1]
+    assert "review_workspace_change" not in catalogs[-1]
+
+
+@pytest.mark.parametrize(
+    ("fields", "expected"),
+    [
+        ({"keyword": "untrusted"}, ["plan.graph_id", "plan.downloader_id"]),
+        (
+            {
+                "graph_id": 1,
+                "downloader_id": 1,
+                "keyword": "untrusted",
+                "dir": "/synthetic",
+                "interval_num": 0,
+                "transfer_method": "untrusted",
+            },
+            ["plan.interval_num", "plan.transfer_method"],
+        ),
+    ],
+)
+def test_plan_guidance(fields, expected):
+    result = asyncio.run(
+        tools.execute_tool(
+            "validate_download_plan",
+            dumps({"plan": fields}).decode(),
+            ADMIN,
+            conversation_id=1,
+            call_id="invalid",
+        )
+    )
+
+    guidance = result["error"]["guidance"]
+    assert all(key in guidance for key in expected)
+    assert "untrusted" not in guidance
+    assert len(guidance) <= 450
+
+
+def test_question_guidance():
+    result = asyncio.run(
+        tools.execute_tool(
+            "ask_user",
+            dumps(
+                {
+                    "questions": [
+                        {
+                            "title": "pick",
+                            "options": [{"label": "one", "untrusted": "value"}],
+                        }
+                    ]
+                }
+            ).decode(),
+            ADMIN,
+            conversation_id=1,
+            call_id="invalid",
+        )
+    )
+
+    guidance = result["error"]["guidance"]
+    assert "questions[0].options[0].detail" in guidance
+    assert "untrusted" not in guidance and "value" not in guidance
+
+
+def test_misplaced_option():
+    plan = {
+        "keyword": "Lantern",
+        "graph_id": 1,
+        "downloader_id": 1,
+        "dir": "/synthetic",
+        "interval_num": 6,
+        "ingest_workflow_id": 1,
+        "untrusted": "private-input",
+    }
+    result = asyncio.run(
+        tools.execute_tool(
+            "validate_download_plan",
+            dumps({"plan": plan}).decode(),
+            ADMIN,
+            conversation_id=1,
+            call_id="misplaced",
+        )
+    )
+
+    guidance = result["error"]["guidance"]
+    assert "ingest_workflow_id" in guidance and "top level" in guidance
+    assert "untrusted" not in guidance and "private-input" not in guidance
 
 
 def test_invalid_section():

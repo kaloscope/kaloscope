@@ -598,7 +598,17 @@ class AssistantCatalog:
         Returns:
             Updated list of tool schemas for subsequent model rounds.
         """
+        plan_call = (
+            self.preparing_download
+            and self.plan_only
+            and not self.authoring
+            and name in PLAN_AUTHORING_TOOLS
+        )
         if not result["ok"]:
+            if plan_call:
+                # keep the argument schema available for correcting the request
+                self.workspace = self.batch = False
+                return build(self._plan_profile())
             if self.workspace:
                 return build(CatalogProfile(workspace=True))
             if self.batch:
@@ -626,7 +636,7 @@ class AssistantCatalog:
                 if is_tool_visible(entry["function"]["name"], focus)
             ]
 
-        if self._triggers_plan_authoring(name, result):
+        if plan_call or self._triggers_plan_authoring(name, result):
             # plan pages and offered changes need room, as authoring does
             self.plan_only |= (
                 self.plan_change
@@ -638,6 +648,9 @@ class AssistantCatalog:
             if name == "get_download_plan_options":
                 self.preparing_download = True
             self.plan_authoring = True
+            if self.preparing_download and self.plan_only:
+                # a previous workspace or file lookup must not mask the plan tools
+                self.workspace = self.batch = False
             schemas = (
                 build(self._plan_profile())
                 if self.plan_only

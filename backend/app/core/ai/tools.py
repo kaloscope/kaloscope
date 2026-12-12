@@ -1327,6 +1327,33 @@ def media_resources(name: str, arguments: dict, data: dict) -> list[str]:
     return [media_resource(library_id) for library_id in ids]
 
 
+def _argument_field(schema: dict, location: tuple[int | str, ...]) -> str:
+    """Name the declared part of a validation path without exposing input keys.
+
+    Args:
+        schema: Compact tool argument schema.
+        location: Pydantic error location, possibly including untrusted keys.
+
+    Returns:
+        Dotted property path with array indexes, stopping at arbitrary mappings
+        and unresolved variants. Return an empty string for unknown root keys.
+    """
+    field = ""
+    node = schema
+    for part in location:
+        if ref := node.get("$ref"):
+            node = schema.get("$defs", {}).get(ref.removeprefix("#/$defs/"), {})
+        if isinstance(part, int) and node.get("items"):
+            node = node["items"]
+            field += f"[{part}]"
+        elif part in node.get("properties", {}):
+            node = node["properties"][part]
+            field = f"{field}.{part}" if field else part
+        else:
+            break
+    return field
+
+
 def _argument_guidance(tool: AssistantTool, exc: ValidationError) -> str:
     """Describe a bounded set of argument corrections using declared field names.
 
@@ -1338,20 +1365,25 @@ def _argument_guidance(tool: AssistantTool, exc: ValidationError) -> str:
         Guidance with schema constraints and explicit validator rules. Unknown
         keys, arbitrary dictionary paths and raw inputs are omitted.
     """
+    schema = loads(_parameter_schema(tool.arguments))
     hints = []
     for error in exc.errors(
         include_input=False, include_url=False, include_context=False
     ):
         kind = error["type"]
-        loc = error["loc"]
+        field = _argument_field(schema, error["loc"])
         if kind == "extra_forbidden":
-            hint = "Remove extra fields not in the schema."
+            key = error["loc"][-1]
+            if field and key in schema.get("properties", {}):
+                hint = f"Use {key} at the top level, outside {field}."
+            else:
+                hint = "Remove extra fields not in the schema."
         elif kind == "json_invalid":
             hint = "Send a valid JSON object."
         elif kind == "value_error":
             # explicit model rules can describe dependencies between fields
             hint = error["msg"].removeprefix("Value error, ")
-        elif loc and loc[0] in tool.arguments.model_fields:
+        elif field:
             # only schema-defined constraints have safe detailed messages
             message = (
                 error["msg"]
@@ -1372,7 +1404,7 @@ def _argument_guidance(tool: AssistantTool, exc: ValidationError) -> str:
                 }
                 else "Check the field type and constraints."
             )
-            hint = f"{loc[0]}: {message}"
+            hint = f"{field}: {message}"
         else:
             continue
         if hint not in hints:
