@@ -3,12 +3,13 @@
 from pathlib import Path
 from typing import Self
 
-from pydantic import BaseModel, ConfigDict, Field, PositiveInt, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from tortoise.expressions import Case, Q, Subquery, When
 
 from app.core.dl.access import ADMIN_PREVIEW
 from app.core.dl.driver import DownloadState
 from app.core.exceptions import NotFoundException
+from app.models.assistant import ResourceID
 from app.models.download import (
     DownloadPlan,
     DownloadPlanAttempt,
@@ -24,11 +25,11 @@ from app.services.media import MediaItemService
 class IngestionQuery(BaseModel):
     """Select a subscription, a specific check, or a single download task."""
 
-    model_config = ConfigDict(extra="forbid")
-    plan_id: PositiveInt | None = None
-    attempt_id: PositiveInt | None = None
-    task_id: PositiveInt | None = None
-    page: int = Field(ge=1, default=1)
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+    plan_id: ResourceID | None = None
+    attempt_id: ResourceID | None = None
+    task_id: ResourceID | None = None
+    page: int = Field(ge=1, le=2**53 - 1, strict=True, default=1)
 
     @model_validator(mode="after")
     def select_target(self) -> Self:
@@ -166,12 +167,25 @@ async def diagnose_ingestion(query: IngestionQuery, user: UserInfo) -> dict:
     ADMIN_PREVIEW.require(user)
     offset = (query.page - 1) * 10
     if query.task_id:
-        task = await DownloadTask.get_or_none(id=query.task_id)
+        # transfers use recorded destinations, never the source file manifest
+        task = await DownloadTask.get_or_none(id=query.task_id).only(
+            "id",
+            "plan_attempt_id",
+            "name",
+            "state",
+            "transfer_lib_id",
+            "transfer_method",
+            "transfer_pending",
+            "last_transfer_failed",
+            "transfer_targets",
+        )
         if not task:
             raise NotFoundException
         facts = await task_evidence(task, query.page)
         if task.plan_attempt_id:
-            attempt = await DownloadPlanAttempt.get_or_none(id=task.plan_attempt_id)
+            attempt = await DownloadPlanAttempt.get_or_none(
+                id=task.plan_attempt_id
+            ).only("plan_id")
             if attempt:
                 facts["plan_id"] = attempt.plan_id
         return facts
@@ -195,7 +209,17 @@ async def diagnose_ingestion(query: IngestionQuery, user: UserInfo) -> dict:
             "tasks": await tasks.offset(offset).limit(10).values("id", "name", "state"),
             "next_page": query.page + 1 if offset + 10 < total else None,
         }
-    plan = await DownloadPlan.get_or_none(id=query.plan_id).select_related("graph")
+    # scheduling depends on publication state, not the full workflow or draft
+    plan = await DownloadPlan.get_or_none(id=query.plan_id).only(
+        "id",
+        "creation_receipt",
+        "last_exec",
+        "interval_start",
+        "interval_end",
+        "total_count",
+        "total_limit",
+        "graph__state",
+    )
     attempts = DownloadPlanAttempt.filter(plan_id=query.plan_id).order_by("-id")
     total = await attempts.count()
     if not plan and not total:

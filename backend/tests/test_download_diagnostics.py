@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from pydantic import ValidationError
 
 from app.core.ai import tools
 from app.core.dl import syncer
@@ -28,6 +29,25 @@ from tests.test_mcp import application, call
 from tests.test_services_download import DraftDriver
 
 pytestmark = pytest.mark.usefixtures("isolate")
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        {"task_id": True},
+        {"attempt_id": "1"},
+        {"plan_id": 1.0},
+        {"task_id": 2**53},
+        {"attempt_id": 2**53},
+        {"plan_id": 2**53},
+        {"task_id": 1, "page": True},
+        {"task_id": 1, "page": 2**53},
+        {"plan_id": 1, "task_id": 1},
+    ],
+)
+def test_invalid_target(query):
+    with pytest.raises(ValidationError):
+        IngestionQuery.model_validate_json(dumps(query))
 
 
 def test_trace(monkeypatch):
@@ -197,13 +217,26 @@ def test_diagnostic_scope():
         async with application() as app:
             graph, _, _ = await fixture_plan()
             attempt = await DownloadPlanAttempt.create(
-                plan_id=15, workflow_id=graph.id, status="unconfirmed"
+                id=1, plan_id=15, workflow_id=graph.id, status="unconfirmed"
             )
+            name = "diagnose_download_ingestion"
             query = {"query": {"attempt_id": attempt.id}}
             with pytest.raises(ForbiddenException):
-                await call(app, "diagnose_download_ingestion", query, token="reader")
-            admin = await call(app, "diagnose_download_ingestion", query, token="admin")
+                await call(app, name, query, token="reader")
+            admin = await call(app, name, query, token="admin")
             assert admin["structuredContent"]["stage"] == "unconfirmed"
             assert admin["structuredContent"]["linked_task_count"] == 0
+
+            invalid = {"attempt_id": True}
+            answer = await tools.execute_tool(
+                name,
+                dumps(invalid).decode(),
+                app.shared_ctx.sessions["admin"],
+                conversation_id=1,
+                call_id="diagnosis",
+            )
+            remote = await call(app, name, {"query": invalid})
+            assert not answer["ok"] and answer["error"]["code"] == "bad_request"
+            assert remote.get("isError") and "structuredContent" not in remote
 
     asyncio.run(run())
