@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from app.core.flow.reference import SELF_CONTAINED_RECIPES
+from app.utils.json import dumps
 
 type ActionDomain = Literal[
     "questions", "personal", "workspace", "search", "downloads", "workflows", "media"
@@ -108,6 +109,7 @@ DOMAIN_TOOLS: dict[ActionDomain, frozenset[str]] = {
             "list_media_libraries",
             "list_media_items",
             "get_media_item",
+            "get_watch_progress",
             "review_media_batch",
         }
     ),
@@ -227,6 +229,7 @@ class CatalogProfile:
     schedule: bool = False
     plan_change: bool = False
     task_action: bool = False
+    selected_task: bool = False
     media_change: bool | Collection[str] = False
     batch: bool = False
     workspace: bool = False
@@ -279,7 +282,7 @@ DEFAULT_UNLOCK_RULES: tuple[_UnlockRule, ...] = (
     (frozenset({"run_workflow"}), lambda p: p.trial),
     (
         frozenset({"diagnose_download_ingestion"}),
-        lambda p: p.plan_change or p.task_action,
+        lambda p: p.selected_task or p.plan_change or p.task_action,
     ),
     (SCHEDULE_TOOLS, lambda p: p.schedule),
     (PLAN_CHANGE_TOOLS, lambda p: p.plan_change),
@@ -305,7 +308,21 @@ def is_tool_visible(name: str, profile: CatalogProfile) -> bool:
             return False
 
     if profile.domain is not None:
-        return name in DOMAIN_TOOLS[profile.domain] or name in DOMAIN_COMMON
+        if name in DOMAIN_TOOLS[profile.domain] or name in DOMAIN_COMMON:
+            return True
+        if profile.domain == "media" and name in MEDIA_CHANGE_TOOLS:
+            return profile.media_change is True or (
+                bool(profile.media_change) and name in profile.media_change
+            )
+        if profile.domain == "downloads":
+            return (profile.task_action and name in TASK_ACTION_TOOLS) or (
+                profile.plan_change and name in PLAN_CHANGE_TOOLS
+            )
+        if profile.domain == "workflows":
+            return (profile.schedule and name in SCHEDULE_TOOLS) or (
+                profile.trial and name in TRIAL_TOOLS
+            )
+        return False
 
     for group, allowed in DEFAULT_UNLOCK_RULES:
         if name in group and not allowed(profile):
@@ -354,6 +371,7 @@ class AssistantCatalog:
     schedule: bool = False
     plan_change: bool = False
     task_action: bool = False
+    selected_task: bool = False
     media_change: bool | frozenset[str] = False
     workspace: bool = False
     batch: bool = False
@@ -415,6 +433,8 @@ class AssistantCatalog:
 
         return cls(
             page_type=page_type,
+            selected_task=page_type in {"active_downloads", "completed_downloads"}
+            and bool((context or {}).get("selected_ids")),
             plan_authoring=plan_only,
             plan_only=plan_only,
             preparing_download=preparing_download,
@@ -434,6 +454,7 @@ class AssistantCatalog:
         """
         return CatalogProfile(
             domain=self.initial_domain,
+            selected_task=self.selected_task and not self.plan_only,
             plan_authoring=self.plan_authoring,
             plan_only=self.plan_only,
             schedule=self.schedule,
@@ -460,13 +481,18 @@ class AssistantCatalog:
             media_change=self.media_change,
         )
 
-    def _active_profile(self) -> CatalogProfile:
-        """Build the general active profile from all current unlock flags.
+    def _active_profile(self, domain: ActionDomain | None = None) -> CatalogProfile:
+        """Build a profile that retains prerequisites met earlier in the turn.
+
+        Args:
+            domain: Restrict the catalog to a discovered domain when supplied.
 
         Returns:
-            Profile reflecting every unlocked capability in this turn.
+            Profile reflecting the turn's unlocked capabilities.
         """
         return CatalogProfile(
+            domain=domain,
+            selected_task=self.selected_task and not self.plan_only,
             authoring=self.authoring,
             plan_authoring=self.plan_authoring,
             plan_only=self.plan_only,
@@ -534,6 +560,7 @@ class AssistantCatalog:
         answer_only: bool,
         subscription_answer: bool,
         allow_answer_tool: Callable[[str, bool], bool],
+        schema_budget: int | None = None,
     ) -> list[Any]:
         """Advance unlock flags and rebuild tool schemas after a completed tool call.
 
@@ -545,6 +572,8 @@ class AssistantCatalog:
             answer_only: Whether this turn continues a structured `ask_user` card.
             subscription_answer: Whether `answer_only` continues a subscription card.
             allow_answer_tool: Predicate filtering tools permitted on answer turns.
+            schema_budget: Maximum serialized schema bytes before focusing a
+                mixed catalog on the latest successful prerequisite.
 
         Returns:
             Updated list of tool schemas for subsequent model rounds.
@@ -557,6 +586,25 @@ class AssistantCatalog:
             return schemas
 
         data = result["data"]
+        visible = {entry["function"]["name"] for entry in schemas}
+
+        def unlock(focus: CatalogProfile) -> list[Any]:
+            """Keep earlier actions when they fit alongside the latest unlock.
+
+            Args:
+                focus: Profile for the action group just unlocked.
+
+            Returns:
+                Current schemas or a reduced set that still allows rediscovery.
+            """
+            active = build(self._active_profile())
+            if schema_budget is None or len(dumps(active)) <= schema_budget:
+                return active
+            return [
+                entry
+                for entry in active
+                if is_tool_visible(entry["function"]["name"], focus)
+            ]
 
         if self._triggers_plan_authoring(name, result):
             # plan pages and offered changes need room, as authoring does
@@ -570,39 +618,49 @@ class AssistantCatalog:
             if name == "get_download_plan_options":
                 self.preparing_download = True
             self.plan_authoring = True
-            schemas = build(self._plan_profile())
+            schemas = (
+                build(self._plan_profile())
+                if self.plan_only
+                else unlock(CatalogProfile(plan_authoring=True))
+            )
 
-        if not self.trial and name == "validate_workflow" and data.get("valid"):
+        if (
+            name == "validate_workflow"
+            and data.get("valid")
+            and "run_workflow" not in visible
+        ):
             # trial runs follow a successful static check of the same turn
             self.trial = True
-            schemas = build(self._active_profile())
+            schemas = unlock(CatalogProfile(trial=True))
 
-        if not self.schedule and name == "list_workflow_jobs":
+        if name == "list_workflow_jobs" and "review_workflow_schedule" not in visible:
             # schedule changes follow a listing of the current schedules
             self.schedule = True
-            schemas = build(self._active_profile())
+            schemas = unlock(CatalogProfile(schedule=True))
 
         if not self.authoring and name == "get_download_plan":
             # plan changes follow reading the plan and focus on plan tools
             self.plan_change = self.plan_authoring = self.plan_only = True
             schemas = build(self._plan_profile())
 
-        if not self.task_action and name in {
+        if "review_download_task_action" not in visible and name in {
             "list_download_tasks",
             "get_download_task",
         }:
             # task actions follow reading the current tasks
             self.task_action = True
-            schemas = build(self._active_profile())
+            schemas = unlock(CatalogProfile(task_action=True))
 
-        if self.media_change is not True and name in {
+        if (
+            self.media_change is not True or "review_library_scan" not in visible
+        ) and name in {
             "list_media_libraries",
             "list_media_items",
             "get_media_item",
         }:
             # scans and rescrapes follow reading the current media
             self.media_change = True
-            schemas = build(self._active_profile())
+            schemas = unlock(CatalogProfile(media_change=True))
 
         if name == "get_workflow_reference" and data.get("topic") in RECIPE_TOPICS:
             # keep full domain catalogs for ordinary turns, focus recipe builds
@@ -636,7 +694,7 @@ class AssistantCatalog:
             domain = data["domain"]
             self.workspace = domain == "workspace"
             self.batch = False
-            if (
+            resume_plan = (
                 self.preparing_download
                 and self.plan_only
                 and not self.authoring
@@ -644,22 +702,18 @@ class AssistantCatalog:
                     domain in {"search", "downloads"}
                     or (subscription_answer and domain == "questions")
                 )
-            ):
-                schemas = build(self._plan_profile())
-                data["tools"] = sorted(
-                    entry["function"]["name"]
-                    for entry in schemas
-                    if not answer_only
-                    or allow_answer_tool(entry["function"]["name"], subscription_answer)
-                )
-            else:
-                schemas = build(CatalogProfile(domain=domain))
-                if answer_only:
-                    data["tools"] = [
-                        tool_name
-                        for tool_name in data["tools"]
-                        if allow_answer_tool(tool_name, subscription_answer)
-                    ]
+            )
+            schemas = build(
+                self._plan_profile() if resume_plan else self._active_profile(domain)
+            )
+            offered = {entry["function"]["name"] for entry in schemas}
+            if not resume_plan:
+                offered -= DOMAIN_COMMON - DOMAIN_TOOLS[domain]
+            data["tools"] = sorted(
+                tool
+                for tool in offered
+                if not answer_only or allow_answer_tool(tool, subscription_answer)
+            )
 
         return schemas
 

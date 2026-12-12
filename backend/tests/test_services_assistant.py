@@ -1244,6 +1244,36 @@ def test_deadline(monkeypatch):
     assert upstream.is_closed
 
 
+@pytest.mark.parametrize("progress", [False, True])
+def test_stream_heartbeats(monkeypatch, progress):
+    class Heartbeats(EventStream):
+        async def __aiter__(self):
+            for _ in range(15):
+                await asyncio.sleep(0.02)
+                yield b": keep-alive\n\n"
+                if progress:
+                    yield EventStream([chunk({"content": "a"})]).payload
+            async for part in super().__aiter__():
+                yield part
+
+    monkeypatch.setattr(service, "MODEL_TIMEOUT", 0.15)
+    upstream = httpx.Response(
+        200,
+        headers={"Content-Type": "text/event-stream"},
+        stream=Heartbeats([chunk({"role": "assistant", "content": "late"}, "stop")]),
+    )
+    configure(monkeypatch, lambda _: upstream)
+
+    events = asyncio.run(collect())
+
+    assert upstream.is_closed
+    if progress:
+        assert events[-1].event == "done"
+    else:
+        assert events[-1].data == {"code": "ai_timeout"}
+        assert all(event.event != "text_delta" for event in events)
+
+
 def test_cancel_model(monkeypatch):
     async def run():
         upstream = response(

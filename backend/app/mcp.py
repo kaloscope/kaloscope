@@ -24,7 +24,12 @@ from pydantic import BaseModel, Field, StringConstraints
 from sanic import HTTPResponse, Request, Sanic, raw
 from starlette.requests import Request as ASGIRequest
 
-from app.core.ai.queries import DOWNLOAD_STORED_FIELDS, download_plans, trial_run
+from app.core.ai.queries import (
+    DOWNLOAD_STORED_FIELDS,
+    download_plans,
+    season_coverage,
+    trial_run,
+)
 from app.core.constants import MCP_PATH
 from app.core.dl.access import DOWNLOAD_GRANTS
 from app.core.exceptions import (
@@ -99,6 +104,7 @@ from app.models.mcp_results import (
     ReplacementResult,
     ScheduleReviewResult,
     TaskActionReviewResult,
+    WatchProgressResult,
     WorkflowDetails,
     WorkflowDraftResult,
     WorkflowDraftVersion,
@@ -112,6 +118,7 @@ from app.models.mcp_results import (
 from app.models.media import (
     LibraryConfig,
     LibraryScan,
+    LibType,
     MediaBatch,
     MediaChangeApply,
     MediaQuery,
@@ -144,7 +151,7 @@ from app.services.media import MediaItemService, MediaLibService
 from app.services.media_batches import MediaBatchService
 from app.services.media_changes import MediaChangeService
 from app.services.plan_replacement import PlanReplacementService
-from app.services.user import UserFavoriteService, UserService
+from app.services.user import UserFavoriteService, UserHistoryService, UserService
 from app.services.workflow_authoring import (
     probe_http_request as probe_request,
 )
@@ -1752,8 +1759,50 @@ def create_server() -> MCPServer:
     @server.tool(
         access="read",
         description=(
+            "Read the authenticated account's most recent matching video progress "
+            "without starting playback."
+        ),
+    )
+    async def get_watch_progress(
+        ctx: Context,
+        item_id: Annotated[
+            _ResourceID | None,
+            Field(
+                description="Movie, show or episode ID. A show includes its episodes."
+            ),
+        ] = None,
+        keyword: Annotated[
+            str | None,
+            Field(
+                min_length=1,
+                max_length=255,
+                description="Title or filename substring for the video or show.",
+            ),
+        ] = None,
+    ) -> WatchProgressResult:
+        """Read the token owner's latest retained video position.
+
+        Args:
+            ctx: Authenticated account context.
+            item_id: Optional item or series ID.
+            keyword: Optional title or filename filter applied alongside the ID.
+
+        Returns:
+            History availability and the most recent matching position.
+        """
+        return WatchProgressResult.model_validate(
+            await _read(
+                UserHistoryService.watch_progress(
+                    _user(ctx), item_id=item_id, keyword=keyword
+                )
+            )
+        )
+
+    @server.tool(
+        access="read",
+        description=(
             "Read a media item's local metadata, metadata issues, owning library, "
-            "visible parent/children, and `app_path`."
+            "visible parent/children, TV season gaps, and `app_path`."
         ),
     )
     async def get_media_item(
@@ -1773,12 +1822,17 @@ def create_server() -> MCPServer:
             item_id: Media ID returned by `list_media_items` or a visible child.
 
         Returns:
-            Item details with owning library, visible relatives, and local metadata.
+            Item details with owning library, visible relatives, local metadata
+            and observed season coverage for numbered TV episodes.
 
         Raises:
             ToolError: If library access is denied or the item is unavailable.
         """
         details = await _read(MediaItemService.get_details(item_id, _user(ctx)))
+        if details["lib_type"] == LibType.TV_SHOW and (
+            coverage := season_coverage(details["children"])
+        ):
+            details["season_coverage"] = coverage
         details["app_path"] = f"{MEDIA_PATH}/{details['lib']['id']}/{details['id']}"
         return MediaDetails.model_validate(details)
 

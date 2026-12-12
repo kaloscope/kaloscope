@@ -1335,7 +1335,7 @@ def test_reasoning_history():
                 previous, content="Saved public reply", status="complete"
             )
             await previous.refresh_from_db()
-            messages = await history.turn_messages(previous, AIProviderPreset.DEEPSEEK)
+            messages = history.turn_messages(previous, [], AIProviderPreset.DEEPSEEK)
 
             assert all(message["role"] == "user" for message in messages)
             assert "Saved public reply" in dumps(messages).decode()

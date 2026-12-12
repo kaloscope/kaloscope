@@ -98,6 +98,8 @@ MAX_TOOL_CALLS = 16
 MAX_MODEL_TURNS = MAX_TOOL_CALLS + 1
 MAX_BATCH_TOOL_CALLS = 8
 MAX_CONTEXT_BYTES = 512 * 1024
+# includes the serialized system message and tool list at the local context floor
+MAX_FIXED_BYTES = 24796
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 FINAL_ANSWER_PROMPT = (
     "End this turn without more tools; tools remain available in later turns. "
@@ -588,6 +590,7 @@ class AssistantService:
         Raises:
             KaloscopeException: If the output is incomplete or a limit is exceeded.
             APIError: If the provider request fails.
+            TimeoutError: If the next SDK event exceeds `MODEL_TIMEOUT` seconds.
         """
         # a review shown in the previous turn may be confirmed in this one
         reviewed = await AssistantSessionService.reviewed(turn)
@@ -654,6 +657,9 @@ class AssistantService:
             cloud_input_tokens=CLOUD_INPUT_TOKENS,
         )
         schemas = tool_schemas(user, profile=catalog.initial_profile())
+        schema_budget = MAX_FIXED_BYTES - len(
+            dumps([{"role": "system", "content": SYSTEM_PROMPT}])
+        )
 
         # only a server-confirmed editable designer receives saveable direct edits
         canvas = (
@@ -864,7 +870,12 @@ class AssistantService:
                     if provider.preset == AIProviderPreset.DEEPSEEK
                     else None,
                 ) as stream:
-                    async for event in stream:
+                    # ignore transport heartbeats when timing the next model event
+                    while True:
+                        async with asyncio.timeout(MODEL_TIMEOUT):
+                            event = await anext(stream, None)
+                        if event is None:
+                            break
                         if event.type == "chunk":
                             # retain structured reasoning fragments in provider order
                             for item in event.chunk.choices:
@@ -1136,6 +1147,7 @@ class AssistantService:
                     answer_only=answer_only,
                     subscription_answer=subscription_answer,
                     allow_answer_tool=allow_answer_tool,
+                    schema_budget=schema_budget,
                 )
 
                 # a result committed together with its effect is authoritative

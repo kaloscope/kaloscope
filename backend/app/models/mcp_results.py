@@ -621,6 +621,30 @@ class LibraryStatus(LibraryResult):
     )
 
 
+class WatchProgress(Result):
+    """Describe one retained playback position and its visible video."""
+
+    item_id: int
+    library_id: int
+    parent_id: int | None
+    series_title: str | None
+    title: str
+    season: int | None
+    episode: int | None
+    position_seconds: int | None
+    percentage: int | None
+    updated_at: str | None
+
+
+class WatchProgressResult(Result):
+    """Return the caller's last matching video position, if available."""
+
+    enabled: bool = Field(description="Whether this account retains watch history.")
+    progress: WatchProgress | None = Field(
+        description="Newest visible match. Null means no retained position was found."
+    )
+
+
 class MediaResult(RecordResult):
     """Describe indexed media using the existing list and relation field shapes."""
 
@@ -715,6 +739,23 @@ class MediaResult(RecordResult):
     )
 
 
+class SeasonCoverage(Result):
+    """Describe visible indexed episodes within the observed season bounds."""
+
+    season: PositiveInt
+    first_episode: PositiveInt
+    last_episode: PositiveInt
+    indexed_count: int = Field(description="Distinct positive episode numbers.")
+    gap_count: int
+    gaps: list[int] = Field(
+        description="First 20 unindexed numbers between the observed endpoints."
+    )
+    multiple_files_count: int
+    multiple_files: list[int] = Field(
+        description="First 20 episode numbers with more than one visible file."
+    )
+
+
 class MediaDetails(MediaResult):
     """Include current metadata and visible relatives for all supported media kinds."""
 
@@ -730,6 +771,11 @@ class MediaDetails(MediaResult):
     children: list[MediaResult] = Field(
         description="Visible direct children in the same library, such as episodes or "
         "chapters."
+    )
+    season_coverage: list[SeasonCoverage] | None = Field(
+        default=None,
+        description="Numbered TV seasons only. The last indexed episode does "
+        "not establish the season length.",
     )
     lib_type: LibType = Field(description="Content kind of the owning library.")
     media_type: MediaType = Field(

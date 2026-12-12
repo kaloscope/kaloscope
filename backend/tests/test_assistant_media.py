@@ -3,17 +3,23 @@
 import asyncio
 import json
 from contextlib import asynccontextmanager
+from datetime import timedelta
 from types import SimpleNamespace
 from typing import cast
 
 import pytest
+from tortoise import timezone
 
 from app.core.ai import queries, tools
-from app.core.exceptions import ErrorCode
+from app.core.exceptions import ErrorCode, ForbiddenException, NotFoundException
 from app.models.flow import FlowGraph, FlowTrigger, GraphCategory, GraphState
-from app.models.media import MediaItem, MediaLib
-from app.models.user import Permissions, UserInfo, UserRole
+from app.models.media import MediaItem, MediaLib, MediaQuery
+from app.models.user import Permissions, User, UserHistory, UserInfo, UserRole
+from app.services.media import MediaItemService
+from tests.agent_metrics import measure_reads
 from tests.helpers import memory_db
+from tests.test_mcp import application
+from tests.test_mcp import call as mcp_call
 
 ADMIN = cast(UserInfo, SimpleNamespace(id=1, role=UserRole.ADMIN))
 PLOT = "A linguist decodes an alien language. " * 20
@@ -300,6 +306,177 @@ def test_item_sections(tmp_path):
     asyncio.run(run())
 
 
+def test_child_order(tmp_path):
+    async def run():
+        async with media(tmp_path) as data:
+            show = data.show
+            for name, title, season, episode in (
+                ("late", "z", None, 1),
+                ("tie1", "Straße", 0, 0),
+                ("tie2", "STRASSE", 0, 0),
+                ("unknown", None, 0, None),
+                ("alpha", "", 0, 0),
+            ):
+                await MediaItem.create(
+                    lib=data.shows,
+                    parent=show,
+                    name=name,
+                    title=title,
+                    dir=show.path,
+                    path=f"{show.path}/{name}",
+                    season=season,
+                    episode=episode,
+                    rating="8.25",
+                    extra={"private": True},
+                )
+            for lib, visible in [(data.movies, True), (data.shows, False)]:
+                await MediaItem.create(
+                    lib=lib,
+                    parent=show,
+                    name="excluded",
+                    dir=show.path,
+                    path=f"{show.path}/excluded",
+                    visible=visible,
+                )
+
+            pages = [
+                await queries.media_item_details(
+                    show.id, "children", None, start, 4, ADMIN
+                )
+                for start in range(0, 21, 4)
+            ]
+            rows = [item for page in pages for item in page["data"]]
+            assert [page["next_offset"] for page in pages] == [4, 8, 12, 16, None, None]
+            assert all(page["total"] == 17 for page in pages)
+            assert [item["name"] for item in rows[:4]] == [
+                "alpha",
+                "tie1",
+                "tie2",
+                "unknown",
+            ]
+            assert rows[-1]["name"] == "late"
+            assert len({item["id"] for item in rows}) == 17
+            assert all(
+                item["lib_id"] == data.shows.id and item["parent_id"] == show.id
+                for item in rows
+            )
+            assert all(set(item) == set(queries.MEDIA_FIELDS) for item in rows)
+            assert str(rows[0]["rating"]) == "8.25"
+            summary = await queries.media_item_details(
+                show.id, "summary", None, 0, 20, ADMIN
+            )
+            assert summary["children"]["items"] == rows[:10]
+
+            with pytest.raises(ForbiddenException):
+                await queries.media_item_details(
+                    show.id, "children", None, 0, 5, data.reader
+                )
+            await MediaItem.filter(id=show.id).update(visible=False)
+            with pytest.raises(NotFoundException):
+                await queries.media_item_details(
+                    rows[0]["id"], "children", None, 0, 5, ADMIN
+                )
+
+    asyncio.run(run())
+
+
+def test_season_coverage(tmp_path):
+    async def run():
+        async with application() as app:
+            user = app.shared_ctx.sessions["admin"]
+            lib = await MediaLib.create(
+                name="TV", dir=str(tmp_path), priority=1, lib_type="tv_show"
+            )
+            show = await MediaItem.create(
+                lib=lib, name="Series", dir=lib.dir, path=f"{lib.dir}/Series"
+            )
+            numbers = [(1, n) for n in range(24, 0, -1) if n not in {3, 17}]
+            numbers.extend([(0, 3), (2, 17), (1, 10), (1, None), (None, 3), (1, 0)])
+            for index, (season, episode) in enumerate(numbers):
+                await MediaItem.create(
+                    lib=lib,
+                    parent=show,
+                    name=str(index),
+                    dir=show.path,
+                    path=f"{show.path}/{index}",
+                    season=season,
+                    episode=episode,
+                )
+            await MediaItem.create(
+                lib=lib,
+                parent=show,
+                name="hidden",
+                dir=show.path,
+                path=f"{show.path}/hidden",
+                season=1,
+                episode=3,
+                visible=False,
+            )
+
+            args = {"item_id": show.id, "section": "children", "offset": 3, "limit": 1}
+            page = await call("get_media_item", args, user)
+            external = await mcp_call(app, "get_media_item", {"item_id": show.id})
+
+            first, second = external["structuredContent"]["season_coverage"]
+            assert page["data"]["season_coverage"] == [first]
+            assert first == {
+                "season": 1,
+                "first_episode": 1,
+                "last_episode": 24,
+                "indexed_count": 22,
+                "gap_count": 2,
+                "gaps": [3, 17],
+                "multiple_files_count": 1,
+                "multiple_files": [10],
+            }
+            assert second["season"] == 2
+            assert second["first_episode"] == second["last_episode"] == 17
+            assert second["gaps"] == second["multiple_files"] == []
+
+    asyncio.run(run())
+
+
+def test_sparse_episodes():
+    numbers = [n for n in range(1, 50, 2) for _ in range(2)] + [10**9]
+
+    (season,) = queries.season_coverage([{"season": 1, "episode": n} for n in numbers])
+
+    assert season["gap_count"] == 10**9 - 26
+    assert season["gaps"] == list(range(2, 42, 2))
+    assert season["multiple_files_count"] == 25
+    assert season["multiple_files"] == list(range(1, 41, 2))
+
+
+def test_detail_reads(tmp_path):
+    async def run():
+        async with media(tmp_path) as data:
+            show = data.show
+            async with measure_reads() as reads:
+                details = await MediaItemService.get_details(show.id, ADMIN)
+            assert len(details["children"]) == 12
+            assert 0 < reads["selects"] <= 5
+            async with measure_reads() as reads:
+                page = await MediaItemService.list_items(MediaQuery(), ADMIN)
+            assert 0 < reads["selects"] <= 3
+            for item in [*page["items"], *details["children"]]:
+                assert not {
+                    "lib",
+                    "parent",
+                    "children",
+                    "parent_id",
+                    "lib_id",
+                    "extra",
+                }.intersection(item)
+            for section in ("summary", "metadata"):
+                async with measure_reads() as reads:
+                    await queries.media_item_details(
+                        show.id, section, None, 0, 20, ADMIN
+                    )
+                assert 0 < reads["selects"] <= 5
+
+    asyncio.run(run())
+
+
 def test_long_metadata_text(tmp_path):
     async def run():
         async with media(tmp_path) as data:
@@ -376,6 +553,101 @@ def test_navigation(tmp_path):
                 item["data"]["path"] == f"/medialibs/{data.shows.id}/{data.show.id + 3}"
             )
             assert denied["error"]["code"] == "forbidden"
+
+    asyncio.run(run())
+
+
+def test_watch_progress(tmp_path):
+    async def run():
+        async with application() as app:
+            admin = app.shared_ctx.sessions["admin"]
+            other = app.shared_ctx.sessions["reader"]
+            lib = await MediaLib.create(
+                name="Shows", dir=str(tmp_path), priority=1, lib_type="tv_show"
+            )
+            series = await MediaItem.create(
+                lib=lib,
+                dir=lib.dir,
+                name="Series",
+                title="Lantern",
+                path=f"{lib.dir}/Series",
+            )
+            item = await MediaItem.create(
+                lib=lib,
+                parent=series,
+                dir=series.path,
+                name="Eight",
+                path=f"{series.path}/8",
+                season=1,
+                episode=8,
+            )
+            watched = await UserHistory.create(
+                user_id=admin.id,
+                rel_type="video",
+                rel_id=item.id,
+                position=480,
+                percentage=32,
+            )
+            await UserHistory.create(
+                user_id=other.id,
+                rel_type="video",
+                rel_id=item.id,
+                position=1000,
+                percentage=99,
+            )
+            hidden = await MediaItem.create(
+                lib=lib,
+                parent=series,
+                dir=series.path,
+                name="Hidden",
+                path=f"{series.path}/9",
+                visible=False,
+            )
+            await UserHistory.create(
+                user_id=admin.id, rel_type="video", rel_id=hidden.id, percentage=100
+            )
+            name = "get_watch_progress"
+            args = {"keyword": "lantern"}
+            async with measure_reads() as stats:
+                response = await call(name, args, admin)
+            assert response["ok"]
+            assert 0 < stats["selects"] <= 4
+            result = response["data"]
+            assert result["enabled"]
+            progress = result["progress"]
+            assert (progress["item_id"], progress["parent_id"]) == (item.id, series.id)
+            assert (progress["season"], progress["episode"]) == (1, 8)
+            assert (progress["position_seconds"], progress["percentage"]) == (480, 32)
+            assert "path" not in progress and "user_id" not in progress
+            assert tools.media_resources(name, args, result) == [f"media_lib:{lib.id}"]
+            for filters in ({}, args, {"item_id": series.id}, {"item_id": item.id}):
+                external = await mcp_call(app, name, filters)
+                assert external["structuredContent"] == result
+
+            assert (await call(name, {"user_id": other.id}, admin))["error"][
+                "code"
+            ] == "bad_request"
+            assert (await call(name, args, other))["error"]["code"] == "forbidden"
+            assert (await call(name, {"keyword": "absent"}, admin))["data"][
+                "progress"
+            ] is None
+            await MediaItem.filter(id=series.id).update(visible=False)
+            assert (await call(name, {}, admin))["data"]["progress"] is None
+            await MediaItem.filter(id=series.id).update(visible=True)
+            await UserHistory.filter(id=watched.id).update(
+                updated_at=timezone.now() - timedelta(days=5)
+            )
+            await User.filter(id=admin.id).update(preferences={"watch_records": 1})
+            assert (await mcp_call(app, name))["structuredContent"] == {
+                "enabled": True,
+                "progress": None,
+            }
+            await User.filter(id=admin.id).update(preferences={"watch_records": 0})
+            assert (await call(name, {}, admin))["data"] == {
+                "enabled": False,
+                "progress": None,
+            }
+            assert await UserHistory.all().count() == 3
 
     asyncio.run(run())
 

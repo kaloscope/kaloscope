@@ -8,11 +8,13 @@ from app.core.ai import history, queries, tools
 from app.models.ai import AIProviderPreset
 from app.models.assistant import (
     AssistantConversation,
+    AssistantToolCall,
     AssistantTurn,
     ConversationCreate,
     media_resource,
 )
 from app.models.media import MediaItem, MediaLib
+from app.models.user import Permissions, UserRole
 from app.services.assistant import SYSTEM_PROMPT, AssistantService
 from app.services.assistant_sessions import AssistantSessionService as Sessions
 from app.utils.json import dumps, loads
@@ -25,13 +27,6 @@ from tests.test_mcp import application
 from tests.test_services_assistant import call_delta, chunk, configure, response
 
 
-class TargetMiss(AssertionError):
-    """Distinguish a known baseline gap from unrelated test or service failures."""
-
-
-@pytest.mark.xfail(
-    strict=True, raises=TargetMiss, reason="Full child details before slicing"
-)
 def test_episode_page():
     async def run():
         async with database() as (owner, _):
@@ -65,18 +60,11 @@ def test_episode_page():
             assert (page["total"], page["next_offset"]) == (2000, 20)
             assert [row["episode"] for row in page["data"]] == list(range(1, 21))
             assert all(row["parent_id"] == show.id for row in page["data"])
-            assert 0 < stats["selects"] <= 8006
-            if stats["selects"] > 5:
-                raise TargetMiss(
-                    f"Expected at most 5 SELECTs for one page, got {stats}"
-                )
+            assert 0 < stats["selects"] <= 5, stats
 
     asyncio.run(run())
 
 
-@pytest.mark.xfail(
-    strict=True, raises=TargetMiss, reason="Per-turn history and access queries"
-)
 def test_history_reads():
     async def run():
         async with database() as (owner, _):
@@ -119,11 +107,65 @@ def test_history_reads():
                 m["content"] for m in messages if m["content"].startswith("read-")
             ] == [f"read-{i}" for i in range(100)]
             assert messages[-1]["content"] == current.prompt
-            assert 0 < stats["selects"] <= 202
-            if stats["selects"] > 10:
-                raise TargetMiss(
-                    f"Expected at most 10 SELECTs for history, got {stats}"
+            assert 0 < stats["selects"] <= 10, stats
+
+    asyncio.run(run())
+
+
+def test_mixed_history():
+    async def run():
+        async with database() as (owner, _):
+            lib = await MediaLib.create(
+                name="TV", dir="/synthetic/tv", lib_type="tv_show", priority=1
+            )
+            chat = await AssistantConversation.create(user_id=owner.id, title="TV")
+            ref = media_resource(lib.id)
+            for key, refs in (
+                ("first", [ref]),
+                ("private", [ref, "admin:downloads"]),
+                ("unknown", ["unknown:1"]),
+                ("missing", [ref, media_resource(lib.id + 1)]),
+                ("second", [ref]),
+            ):
+                turn = await AssistantTurn.create(
+                    conversation=chat,
+                    request_id=key,
+                    prompt=key,
+                    content=f"answer-{key}",
+                    status="complete",
+                    resource_ids=refs,
                 )
+                for index, state in enumerate(["complete", "running", "error"]):
+                    await AssistantToolCall.create(
+                        turn=turn,
+                        call_id=f"call-{key}-{index}",
+                        name="get_media_item",
+                        arguments="{}",
+                        status=state,
+                    )
+            owner.role = UserRole.USER
+            owner.perms = Permissions(media_lib_ids=[lib.id, lib.id + 1])
+            current = await Sessions.begin(chat.id, request("current"), owner)
+            async with measure_reads() as stats:
+                messages, _, _ = await history.prepare_context(
+                    None, current, owner, "system", [], None
+                )
+            text = dumps(messages).decode()
+            assert all(key not in text for key in ("private", "unknown", "missing"))
+            assert "call-first-1" not in text
+            assert (
+                text.index("call-first-0")
+                < text.index("call-first-2")
+                < text.index("call-second-0")
+            )
+            assert current.resource_ids == [ref]
+            assert 0 < stats["selects"] <= 6, stats
+
+            owner.perms = Permissions()
+            revised, _, _ = await history.prepare_context(
+                None, current, owner, "system", [], None
+            )
+            assert "call-" not in dumps(revised).decode()
 
     asyncio.run(run())
 
@@ -143,6 +185,12 @@ async def replay(monkeypatch, batches, preset=None):
 
     def handler(upstream):
         body = loads(upstream.content)
+        assert (
+            history.context_size(
+                [{"role": "system", "content": SYSTEM_PROMPT}], body.get("tools", [])
+            )
+            <= 24796
+        )
         index = len(catalogs)
         offered = {entry["function"]["name"] for entry in body.get("tools", [])}
         catalogs.append(offered if body.get("tool_choice") != "none" else set())
@@ -158,6 +206,7 @@ async def replay(monkeypatch, batches, preset=None):
 
     async with application() as app:
         configure(monkeypatch, handler, preset=preset, cloud_budget=True)
+        monkeypatch.setattr(queries, "lib_watcher", lambda: app.ctx.lib_watcher)
         await stored_plan()
         user = app.shared_ctx.sessions["admin"]
         chat = await Sessions.create(
@@ -181,9 +230,6 @@ async def replay(monkeypatch, batches, preset=None):
     return catalogs
 
 
-@pytest.mark.xfail(
-    strict=True, raises=TargetMiss, reason="Lost review on domain re-entry"
-)
 @pytest.mark.parametrize(
     ("domain", "listing", "review"),
     [
@@ -203,25 +249,14 @@ def test_return_to_domain(monkeypatch, domain, listing, review):
     catalogs = asyncio.run(replay(monkeypatch, batches))
 
     assert review in catalogs[1]
+    assert review not in catalogs[2] | catalogs[3]
+    assert review in catalogs[4]
     assert "discover_actions" in catalogs[-1]
-    if review not in catalogs[-1]:
-        raise TargetMiss(f"{review} disappeared after returning to {domain}")
+    assert review in catalogs[-1]
 
 
 @pytest.mark.parametrize(
-    "preset",
-    [
-        pytest.param(
-            None,
-            id="local",
-            marks=pytest.mark.xfail(
-                strict=True,
-                raises=TargetMiss,
-                reason="Mixed tools exceed the local input budget",
-            ),
-        ),
-        AIProviderPreset.DEEPSEEK,
-    ],
+    "preset", [None, AIProviderPreset.DEEPSEEK], ids=["local", "deepseek"]
 )
 def test_mixed_reads(monkeypatch, preset):
     batch = [
@@ -230,14 +265,24 @@ def test_mixed_reads(monkeypatch, preset):
         ("list_media_libraries", {}),
         ("list_workflows", {}),
     ]
-    catalogs = asyncio.run(replay(monkeypatch, [batch], preset))
+    catalogs = asyncio.run(
+        replay(
+            monkeypatch,
+            [
+                batch,
+                [("list_media_libraries", {})],
+                [("discover_actions", {"domain": "downloads"})],
+            ],
+            preset,
+        )
+    )
 
-    if not catalogs[-1]:
-        raise TargetMiss("Four successful reads forced a tools-free final answer")
-    assert "discover_actions" in catalogs[-1]
+    assert all("discover_actions" in names for names in catalogs)
+    assert "validate_download_plan" in catalogs[1]
+    assert "review_library_scan" in catalogs[2]
+    assert "review_download_task_action" in catalogs[3]
 
 
-@pytest.mark.xfail(strict=True, raises=TargetMiss, reason="Missing field guidance")
 def test_invalid_section():
     result = asyncio.run(
         tools.execute_tool(
@@ -252,5 +297,31 @@ def test_invalid_section():
     assert not result["ok"] and result["error"]["code"] == "bad_request"
     guidance = result["error"]["guidance"]
     assert "untrusted-value" not in guidance
-    if "section" not in guidance:
-        raise TargetMiss("The model cannot identify the invalid field")
+    assert all(
+        key in guidance for key in ("section", "summary", "metadata", "children")
+    )
+
+
+@pytest.mark.parametrize(
+    ("arguments", "expected"),
+    [
+        ({"item_id": "untrusted-value"}, "item_id"),
+        ({"item_id": 1, "limit": 2001}, "2000"),
+        ({"item_id": 1, "untrusted-key": "untrusted-value"}, "extra"),
+        ({}, "item_id"),
+    ],
+)
+def test_argument_guidance(arguments, expected):
+    result = asyncio.run(
+        tools.execute_tool(
+            "get_media_item",
+            dumps(arguments).decode(),
+            ADMIN,
+            conversation_id=1,
+            call_id="guidance",
+        )
+    )
+    assert not result["ok"] and result["error"]["code"] == "bad_request"
+    guidance = result["error"]["guidance"]
+    assert expected in guidance.lower()
+    assert "untrusted" not in guidance

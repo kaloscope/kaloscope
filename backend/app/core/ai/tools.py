@@ -169,7 +169,7 @@ from app.services.subscription_intent import (
     subscription_intent,
     superseded_retry,
 )
-from app.services.user import UserFavoriteService, UserService
+from app.services.user import UserFavoriteService, UserHistoryService, UserService
 from app.services.workflow_authoring import (
     probe_http_request,
     validate_workflow_template,
@@ -426,6 +426,13 @@ class MediaItemList(ToolArguments):
     )
     page_num: int = Field(default=1, ge=1, strict=True)
     page_size: int = Field(default=10, ge=1, le=50, strict=True)
+
+
+class WatchProgressQuery(ToolArguments):
+    """Select the most recent saved position for a video or series."""
+
+    item_id: ResourceID | None = None
+    keyword: str | None = Field(default=None, min_length=1, max_length=255)
 
 
 class MediaItemQuery(ToolArguments):
@@ -705,7 +712,7 @@ class AssistantTool:
 TOOLS = (
     AssistantTool(
         "discover_actions",
-        "Switch to tools for a business domain, questions or personal settings.",
+        "Switch domains. Prior reads still count.",
         ActionDiscovery,
     ),
     AssistantTool(
@@ -733,7 +740,8 @@ TOOLS = (
     ),
     AssistantTool(
         "diagnose_download_ingestion",
-        "Trace one plan, attempt or task to recorded transfer and index evidence.",
+        "Check ingestion from transfer and index records. Use one task_id "
+        "(from selected_ids), plan_id or attempt_id.",
         IngestionQuery,
     ),
     AssistantTool(
@@ -771,7 +779,7 @@ TOOLS = (
     ),
     AssistantTool(
         "get_download_plan",
-        "Read plan and first-attempt outcome; not live download success.",
+        "Plan and first check, not live task status.",
         PlanID,
     ),
     AssistantTool(
@@ -807,8 +815,8 @@ TOOLS = (
     ),
     AssistantTool(
         "get_workflow_reference",
-        "Read rules/recipes. Recipe include_nodes=true bundles needed fields, "
-        "defaults, handles and context rules; no separate schema reads needed.",
+        "Rules or recipes. include_nodes=true bundles schemas, defaults, handles and "
+        "context rules.",
         ReferenceQuery,
     ),
     AssistantTool(
@@ -839,9 +847,8 @@ TOOLS = (
     ),
     AssistantTool(
         "preview_workflow_draft",
-        "Apply nodes/edges incrementally; incomplete graphs allowed. [] reads. "
-        "No save/publish; final Keep/Revert. Outside designer: reference only. "
-        "Conflict: revert/reload. Remove edges first.",
+        "Incremental edits. Partial graphs OK. [] reads. No save/publish. "
+        "Keep/Revert in designer only. Conflict: revert/reload. Remove edges first.",
         WorkflowPreview,
     ),
     AssistantTool(
@@ -852,8 +859,8 @@ TOOLS = (
     ),
     AssistantTool(
         CREATE_TOOL,
-        "Explicit authoring/template copy only: unpublished draft; a copy omits "
-        "category/description. Retries replay, duplicate names fail.",
+        "Requested drafts only. Omit category/description for copies. Retries "
+        "replay. Names must be unique.",
         WorkflowCreate,
     ),
     AssistantTool(
@@ -869,39 +876,43 @@ TOOLS = (
     ),
     AssistantTool(
         "read_conversation_history",
-        "Read originals by turn_id/tool_call_id; omit both for index pages via "
-        "before. Page text with offset/limit. source_facts are summaries.",
+        "Originals by turn_id/tool_call_id. Index: before. Text: offset/limit. "
+        "source_facts=summaries.",
         HistoryQuery,
     ),
     AssistantTool(
         "list_media_libraries",
-        "List library roots, not folders: type, scan state, ingest bindings.",
+        "Library roots, types, bindings and scan state. Read before "
+        "review_library_scan.",
         MediaLibraryList,
     ),
     AssistantTool(
         "list_media_items",
-        "Page indexed items, not folders; unlisted folders may exist. Check folder "
-        "paths with review_media_batch. keyword=titles; no path=top-level works.",
+        "Page indexed titles. Without path: top-level works. Check actual folders "
+        "via review_media_batch.",
         MediaItemList,
     ),
     AssistantTool(
+        "get_watch_progress",
+        "My last watched video, episode and progress by title keyword or item_id.",
+        WatchProgressQuery,
+    ),
+    AssistantTool(
         "get_media_item",
-        "Read item facts, metadata and child samples. Page metadata/children via "
-        "offset/limit (items; text characters, limit=2000). No scan/scrape/playback.",
+        "Summary or page metadata/children (season gaps, multiple files). "
+        "offset/limit in chars or items, max 2000.",
         MediaItemQuery,
     ),
     AssistantTool(
         "list_download_tasks",
-        "Page shared stored tasks; active excludes completed. UI 50-row page N="
-        "2N-1/2N here. completed=complete; submit_unknown=unconfirmed. "
-        "Details/errors: get_download_task.",
+        "Shared tasks. active excludes completed. UI 50-row page N=2N-1/2N here. "
+        "submit_unknown=unconfirmed. Errors: get_download_task.",
         DownloadList,
     ),
     AssistantTool(
         "get_download_task",
-        "Read stored task status, bytes, bytes/s, progress 0-100, update time/error. "
-        "Null=unknown. Error pages: character offset/limit, next_offset. "
-        "No polling/control.",
+        "Task status, bytes, bytes/s, 0-100%, updated time, error (offset/limit). "
+        "For ingestion use diagnose_download_ingestion. No polling.",
         DownloadDetails,
     ),
     AssistantTool(
@@ -982,7 +993,8 @@ TOOLS = (
     ),
     AssistantTool(
         "review_library_scan",
-        "Preview a movie/TV scan. Show library, bindings and notes for confirmation.",
+        "Preview a library scan for indexing. Show library, bindings and notes "
+        "for confirmation.",
         ScanReview,
     ),
     AssistantTool(
@@ -1002,7 +1014,8 @@ TOOLS = (
     ),
     AssistantTool(
         "review_media_batch",
-        "Omit operation to list. Library page: library_id=page_context.resource_id. "
+        "File operations only. Omit operation to list. Library page: "
+        "library_id=page_context.resource_id. "
         "Library-relative paths; moves stay in one library. Folders can be unindexed. "
         "move merges shows/collections, skips duplicates, "
         "or renames a work folder. organize uses saved naming and cannot undo; "
@@ -1022,8 +1035,8 @@ TOOLS = (
     ),
     AssistantTool(
         "navigate",
-        "Offer a device action button; opened only after a device receipt. "
-        "Designer/media: accessible resource_id; lists: omit it.",
+        "Device button. Require receipt. Designer/media require resource_id, lists "
+        "omit it.",
         NavigationTarget,
     ),
 )
@@ -1269,6 +1282,8 @@ def media_resources(name: str, arguments: dict, data: dict) -> list[str]:
     ids: list[int] = []
     if name == "list_media_libraries":
         ids = [item["id"] for item in data["items"]]
+    elif name == "get_watch_progress" and data.get("progress"):
+        ids = [data["progress"]["library_id"]]
     elif name == "list_media_items":
         ids = [item["lib_id"] for item in data["items"] if item["lib_id"]]
         if isinstance(arguments.get("library_id"), int):
@@ -1278,6 +1293,61 @@ def media_resources(name: str, arguments: dict, data: dict) -> list[str]:
     ):
         ids = [data["library_id"]]
     return [media_resource(library_id) for library_id in ids]
+
+
+def _argument_guidance(tool: AssistantTool, exc: ValidationError) -> str:
+    """Describe a bounded set of argument corrections using declared field names.
+
+    Args:
+        tool: Registered tool that defines the expected argument fields.
+        exc: Validation failure for the model's proposed arguments.
+
+    Returns:
+        Guidance with schema constraints and explicit validator rules. Unknown
+        keys, arbitrary dictionary paths and raw inputs are omitted.
+    """
+    hints = []
+    for error in exc.errors(
+        include_input=False, include_url=False, include_context=False
+    ):
+        kind = error["type"]
+        loc = error["loc"]
+        if kind == "extra_forbidden":
+            hint = "Remove extra fields not in the schema."
+        elif kind == "json_invalid":
+            hint = "Send a valid JSON object."
+        elif kind == "value_error":
+            # explicit model rules can describe dependencies between fields
+            hint = error["msg"].removeprefix("Value error, ")
+        elif loc and loc[0] in tool.arguments.model_fields:
+            # only schema-defined constraints have safe detailed messages
+            message = (
+                error["msg"]
+                if kind
+                in {
+                    "missing",
+                    "literal_error",
+                    "enum",
+                    "int_type",
+                    "string_type",
+                    "bool_type",
+                    "greater_than",
+                    "greater_than_equal",
+                    "less_than",
+                    "less_than_equal",
+                    "string_too_long",
+                    "string_too_short",
+                }
+                else "Check the field type and constraints."
+            )
+            hint = f"{loc[0]}: {message}"
+        else:
+            continue
+        if hint not in hints:
+            hints.append(hint[:200])
+        if len(hints) == 2:
+            break
+    return " ".join(["Correct the arguments to match the tool schema.", *hints])
 
 
 async def execute_tool(
@@ -1313,16 +1383,7 @@ async def execute_tool(
     try:
         args = tool.arguments.model_validate_json(arguments)
     except ValidationError as exc:
-        # explicit model rules state requirements a schema cannot, such as pairing
-        rules = [
-            error["msg"].removeprefix("Value error, ")[:200]
-            for error in exc.errors(include_input=False, include_url=False)
-            if error["type"] == "value_error"
-        ]
-        return tool_error(
-            ErrorCode.BAD_REQUEST,
-            " ".join(["Correct the arguments to match the tool schema.", *rules[:2]]),
-        )
+        return tool_error(ErrorCode.BAD_REQUEST, _argument_guidance(tool, exc))
 
     try:
         async with asyncio.timeout(TOOL_TIMEOUT):
@@ -1521,6 +1582,10 @@ async def execute_tool(
                     )
                 case MediaItemQuery():
                     result = await media_item_details(**args.model_dump(), user=user)
+                case WatchProgressQuery():
+                    result = await UserHistoryService.watch_progress(
+                        user, **args.model_dump()
+                    )
                 case DownloadList():
                     result = await download_tasks(
                         DownloadQuery(**args.model_dump(exclude={"scope"})),
@@ -2776,11 +2841,8 @@ async def read_history(
             query = query.filter(id__lt=args.before)
         turns = await query.order_by("-id").limit(6)
 
-        readable = [
-            record
-            for record in turns[:5]
-            if await AssistantSessionService.allowed(record.resource_ids, user)
-        ]
+        permitted = await AssistantSessionService.readable_turn_ids(turns[:5], user)
+        readable = [record for record in turns[:5] if record.id in permitted]
         calls = (
             await AssistantToolCall.filter(
                 turn_id__in=[record.id for record in readable]

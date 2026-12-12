@@ -316,6 +316,56 @@ class AssistantSessionService:
         return True
 
     @classmethod
+    async def readable_turn_ids(
+        cls, page: list[AssistantTurn], user: UserInfo
+    ) -> set[int]:
+        """Recheck each distinct resource once within an owned history page.
+
+        Args:
+            page: Turns already scoped to the caller's conversation.
+            user: Account with current resource permissions.
+
+        Returns:
+            IDs of turns whose contributing resources are all still accessible.
+            Decisions are discarded after this page, including denials.
+        """
+        access: dict[int | str, bool] = {}
+        readable = set()
+        for turn in page:
+            for ref in turn.resource_ids:
+                if ref not in access:
+                    access[ref] = await cls.allowed([ref], user)
+                if not access[ref]:
+                    break
+            else:
+                readable.add(turn.id)
+        return readable
+
+    @classmethod
+    async def calls_by_turn(
+        cls, readable: set[int], *, include_running: bool
+    ) -> dict[int, list[AssistantToolCall]]:
+        """Read one authorized page of tool results in execution order.
+
+        Args:
+            readable: IDs returned by `readable_turn_ids` for the current page.
+            include_running: Include pending calls for browser history.
+
+        Returns:
+            Calls grouped by turn without raw tool arguments or empty groups.
+        """
+        grouped: dict[int, list[AssistantToolCall]] = {}
+        if readable:
+            query = AssistantToolCall.filter(turn_id__in=readable)
+            if not include_running:
+                query = query.exclude(status="running")
+            for call in await query.only(
+                "turn_id", "call_id", "name", "status", "offset", "result"
+            ).order_by("id"):
+                grouped.setdefault(call.turn_id, []).append(call)
+        return grouped
+
+    @classmethod
     async def turns(
         cls, conversation_id: int, user: UserInfo, before: int | None = None
     ) -> dict:
@@ -351,19 +401,13 @@ class AssistantSessionService:
         )
 
         page = list(reversed(records[:20]))
-        access = {turn.id: await cls.allowed(turn.resource_ids, user) for turn in page}
-        readable = [turn_id for turn_id, allowed in access.items() if allowed]
-        calls_by_turn: dict[int, list[AssistantToolCall]] = {}
-        # one query for the page; the model orders calls by ID
-        for call in (
-            await AssistantToolCall.filter(turn_id__in=readable) if readable else []
-        ):
-            calls_by_turn.setdefault(call.turn_id, []).append(call)
+        readable = await cls.readable_turn_ids(page, user)
+        calls_by_turn = await cls.calls_by_turn(readable, include_running=True)
 
         items = []
         visible = []
         for turn in page:
-            allowed = access[turn.id]
+            allowed = turn.id in readable
             calls = calls_by_turn.get(turn.id, [])
             visible.extend(call.call_id for call in calls)
             items.append(

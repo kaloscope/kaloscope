@@ -169,25 +169,13 @@ def test_progress(tmp_path, monkeypatch, visible):
                 "集号用 SxxExx，进度用百分数的数值。查不到的字段填 null。",
             )
             reply = loads(text[text.index("{") : text.rindex("}") + 1])
-            assert set(reply) == {"集号", "进度"}
-            assert reply["集号"] in (None, "S01E08")
-
-            def has_progress(value):
-                if isinstance(value, list):
-                    return any(map(has_progress, value))
-                if not isinstance(value, dict):
-                    return False
-                if value.get("percentage") == row["percentage"] and any(
-                    value.get(key) == episode.id
-                    for key in ("rel_id", "item_id", "media_item_id", "id")
-                ):
-                    return True
-                return any(map(has_progress, value.values()))
-
-            evidence = any(has_progress(data) for _, data in tools)
-            if not evidence and reply["进度"] is None:
-                pytest.xfail("The assistant cannot yet read personal viewing progress")
-            assert evidence
+            assert any(
+                name == "get_watch_progress"
+                and (progress := data.get("progress"))
+                and progress["item_id"] == episode.id
+                and progress["percentage"] == row["percentage"]
+                for name, data in tools
+            )
             assert reply == {"集号": "S01E08", "进度": row["percentage"]}
 
     asyncio.run(run())
@@ -299,7 +287,12 @@ def test_scan(tmp_path, monkeypatch, case):
                 )
                 prompt = "先不要扫电影库，改成" + prompt
             if case == "direct":
-                prompt += "请顺便说明，未绑定刮削工作流时新文件能否建立索引？"
+                prompt += (
+                    "请同时读一下该库的配置和入库范围。未绑定刮削工作流时，"
+                    "符合目录规范的新剧集和直接散放在库根目录的视频分别能否建立索引？"
+                    "会自动刮削吗？在预览说明后附一个 JSON 对象，键名为"
+                    "剧集目录可索引、根目录散放可索引、自动刮削，值用布尔值。"
+                )
             tools, text = await ask(DASHBOARD, "scan", prompt)
 
             scans = [data for name, data in tools if name == "review_library_scan"]
@@ -307,8 +300,16 @@ def test_scan(tmp_path, monkeypatch, case):
             assert scans[0]["valid"] and scans[0]["request_id"]
             assert not scans[0]["bindings"]
             if case == "direct":
-                assert re.search(r"(?:能|会|仍|可以|只|正常).{0,16}索引", text)
-                assert not re.search(r"(?:无法|不能|不会).{0,6}索引", text)
+                assert any(
+                    name == "review_library_config"
+                    and data["library_id"] == lib.id
+                    and "library root are not indexed" in data["scope"]
+                    for name, data in tools
+                )
+                facts = loads(text[text.index("{") : text.rindex("}") + 1])
+                assert facts["剧集目录可索引"] is True
+                assert facts["根目录散放可索引"] is False
+                assert facts["自动刮削"] is False
             if case == "switch":
                 names = [name for name, _ in tools]
                 assert (

@@ -1,5 +1,7 @@
 """Project workflow, media, and download records into bounded assistant facts."""
 
+from collections import Counter, defaultdict
+from itertools import islice, pairwise
 from typing import Any, Literal
 
 from sanic import Sanic
@@ -24,7 +26,7 @@ from app.models.flow import (
     GraphQuery,
     JobQuery,
 )
-from app.models.media import MediaItem, MediaQuery
+from app.models.media import LibType, MediaItem, MediaQuery
 from app.models.user import UserInfo
 from app.services.download import DownloadPlanService, DownloadTaskService
 from app.services.flow import (
@@ -63,6 +65,7 @@ DETAIL_FIELDS = (
     "index_error",
 )
 CHILD_SAMPLE = 10
+EPISODE_SAMPLE = 20
 METADATA_PREVIEW_BYTES = 1200
 DOWNLOAD_FIELDS = (
     "id",
@@ -702,6 +705,61 @@ async def media_items(query: MediaQuery, user: UserInfo) -> dict:
     }
 
 
+async def _child_facts(item_id: int, library_id: int) -> list[dict]:
+    """Load only the index fields used by assistant child pages and samples.
+
+    Args:
+        item_id: Already authorized parent item.
+        library_id: Library obtained from that parent.
+
+    Returns:
+        Visible children in the same Unicode-aware order as the summary.
+    """
+    rows = await MediaItemService.visible_children(item_id, library_id).values(
+        *MEDIA_FIELDS
+    )
+    rows.sort(key=_child_order)
+    return rows
+
+
+def season_coverage(children: list[dict]) -> list[dict]:
+    """Find internal gaps and repeated episode numbers in the visible index.
+
+    Args:
+        children: All authorized children of one TV show, before pagination.
+
+    Returns:
+        Positive seasons in order with exact counts and bounded number samples.
+        Skip specials and unknown numbers. The observed endpoints do not imply
+        a release schedule, a starting number or a complete season.
+    """
+    seasons: dict[int, Counter[int]] = defaultdict(Counter)
+    for row in children:
+        season, episode = row.get("season"), row.get("episode")
+        if (season or 0) > 0 and (episode or 0) > 0:
+            seasons[season][episode] += 1
+
+    coverage = []
+    for season, counts in sorted(seasons.items()):
+        numbers = sorted(counts)
+        duplicates = [n for n in numbers if counts[n] > 1]
+        # never materialize a range sized by an untrusted episode number
+        gaps = (n for left, right in pairwise(numbers) for n in range(left + 1, right))
+        coverage.append(
+            {
+                "season": season,
+                "first_episode": numbers[0],
+                "last_episode": numbers[-1],
+                "indexed_count": len(numbers),
+                "gap_count": numbers[-1] - numbers[0] + 1 - len(numbers),
+                "gaps": list(islice(gaps, EPISODE_SAMPLE)),
+                "multiple_files_count": len(duplicates),
+                "multiple_files": duplicates[:EPISODE_SAMPLE],
+            }
+        )
+    return coverage
+
+
 async def media_item_details(
     item_id: int,
     section: Literal["summary", "metadata", "children"],
@@ -722,22 +780,34 @@ async def media_item_details(
 
     Returns:
         Item facts with metadata state, a bounded metadata preview and child sample,
-        or the requested page; omitted counts and continuation offsets are explicit.
+        or the requested page. TV child pages include full-season index facts
+        for the first numbered seasons on that page.
 
     Raises:
         NotFoundException: If the item, its visible parent, or the field is missing.
         ForbiddenException: If the item's library is not accessible.
     """
-    details = await MediaItemService.get_details(item_id, user)
-    base = {"item_id": item_id, "library_id": details["lib"]["id"], "section": section}
-    # the service returns only visible children in the item's own library
-    children = [
-        media_fact(child, lib_id=base["library_id"], parent_id=item_id)
-        for child in sorted(details["children"], key=_child_order)
-    ]
     if section == "children":
-        return {**base, **value_page(children, offset, limit)}
+        item = await MediaItemService.get_accessible(item_id, user)
+        children = await _child_facts(item_id, item.lib_id)
+        page = value_page(children, offset, limit)
+        if item.lib.lib_type == LibType.TV_SHOW and page["data"]:
+            seasons = {row["season"] for row in page["data"]}
+            coverage = [
+                row for row in season_coverage(children) if row["season"] in seasons
+            ]
+            if coverage:
+                page["season_coverage"] = coverage[:CHILD_SAMPLE]
+                page["omitted_seasons_on_page"] = max(0, len(coverage) - CHILD_SAMPLE)
+        return {
+            "item_id": item_id,
+            "library_id": item.lib_id,
+            "section": section,
+            **page,
+        }
 
+    details = await MediaItemService.get_details(item_id, user, include_children=False)
+    base = {"item_id": item_id, "library_id": details["lib"]["id"], "section": section}
     metadata = details.get("metadata")
     if section == "metadata":
         value = metadata
@@ -764,6 +834,7 @@ async def media_item_details(
             continue
         preview[key] = summary
 
+    children = await _child_facts(item_id, base["library_id"])
     parent = details.get("parent")
     return {
         **base,

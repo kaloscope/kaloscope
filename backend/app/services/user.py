@@ -1,5 +1,5 @@
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlencode
@@ -653,10 +653,97 @@ class UserHistoryService(BaseService[UserHistory], model=UserHistory):
         return result
 
     @classmethod
+    async def watch_progress(
+        cls, user: UserInfo, *, item_id: int | None = None, keyword: str | None = None
+    ) -> dict[str, Any]:
+        """Read the caller's latest retained video position without cleaning history.
+
+        Args:
+            user: Authenticated administrator whose own history is queried.
+            item_id: Optional movie, show or episode ID. A show includes its episodes.
+            keyword: Optional substring of the item or parent title or filename.
+
+        Returns:
+            Recording status and the newest matching position, or a null position
+            when recording is disabled or no visible retained entry matches.
+
+        Raises:
+            ForbiddenException: If the caller is not an administrator.
+        """
+        if user.role != UserRole.ADMIN:
+            raise ForbiddenException(ErrorCode.PERMISSION_DENIED)
+
+        items = MediaItem.filter(
+            MediaItemService.visible_filter(),
+            lib__lib_type__in=[LibType.MOVIE, LibType.TV_SHOW],
+        )
+        if item_id is not None:
+            items = items.filter(Q(id=item_id) | Q(parent_id=item_id))
+        if keyword:
+            items = items.filter(
+                Q(title__icontains=keyword)
+                | Q(name__icontains=keyword)
+                | Q(parent__title__icontains=keyword)
+                | Q(parent__name__icontains=keyword)
+            )
+
+        # keep preferences, history and item identity in the same read snapshot
+        async with in_transaction():
+            days = await cls.retention_days(user.id, HistoryType.VIDEO)
+            if days == 0:
+                return {"enabled": False, "progress": None}
+            rows = UserHistory.filter(
+                user_id=user.id,
+                rel_type=HistoryType.VIDEO,
+                rel_id__in=Subquery(items.values("id")),
+            )
+            if (cutoff := cls._retention_cutoff(days)) is not None:
+                rows = rows.filter(updated_at__gte=cutoff)
+            entry = await rows.order_by("-updated_at", "-id").first()
+            if entry is None:
+                return {"enabled": True, "progress": None}
+            item = await MediaItemService.get_accessible(entry.rel_id, user)
+            return {
+                "enabled": True,
+                "progress": {
+                    "item_id": item.id,
+                    "library_id": item.lib_id,
+                    "parent_id": item.parent_id,
+                    "series_title": (item.parent.title or item.parent.name)
+                    if item.parent_id is not None
+                    else None,
+                    "title": item.title or item.name,
+                    "season": item.season,
+                    "episode": item.episode,
+                    "position_seconds": entry.position,
+                    "percentage": entry.percentage,
+                    "updated_at": entry.updated_at,
+                },
+            }
+
+    @staticmethod
+    def _retention_cutoff(days: int) -> datetime | None:
+        """Compute the oldest retained timestamp for an enabled history type.
+
+        Args:
+            days: Positive retention window or `-1` for permanent storage.
+
+        Returns:
+            Inclusive lower bound, or `None` for an unlimited window.
+        """
+        if days == -1:
+            return None
+        try:
+            return timezone.now() - timedelta(days=days)
+        except OverflowError:
+            # a retention window beyond the calendar cannot expire records
+            return None
+
+    @classmethod
     async def clean_expired(cls, user_id: int, rel_type: HistoryType):
         """Delete expired history records based on user preferences.
 
-        A value of -1 keeps records permanently. A value of 0 deletes all
+        A value of `-1` keeps records permanently. A value of `0` deletes all
         records of the given type. Positive values expire records by age.
 
         Args:
@@ -664,16 +751,9 @@ class UserHistoryService(BaseService[UserHistory], model=UserHistory):
             rel_type: History type to clean.
         """
         days = await cls.retention_days(user_id, rel_type)
-        if days == -1:
-            return
         if days == 0:
             await UserHistory.filter(user_id=user_id, rel_type=rel_type).delete()
-        else:
-            try:
-                cutoff = timezone.now() - timedelta(days=days)
-            except OverflowError:
-                # a retention window beyond the calendar cannot expire records
-                return
+        elif (cutoff := cls._retention_cutoff(days)) is not None:
             await UserHistory.filter(
                 user_id=user_id, rel_type=rel_type, updated_at__lt=cutoff
             ).delete()

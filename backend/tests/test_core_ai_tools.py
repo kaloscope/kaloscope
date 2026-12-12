@@ -117,6 +117,7 @@ def test_grants():
         "list_media_libraries",
         "list_media_items",
         "get_media_item",
+        "get_watch_progress",
         "get_download_plan",
         "list_download_plans",
         "navigate",
@@ -178,6 +179,35 @@ def test_workspace_catalog():
         "cancel_media_batch",
     } <= names
     assert fixed_size(workspace=True) <= 24796
+
+
+@pytest.mark.parametrize(
+    ("page", "selection", "expected"),
+    [
+        ("active_downloads", [1], True),
+        ("completed_downloads", [1, 2], True),
+        ("completed_downloads", [], False),
+        ("media_library", [1], False),
+    ],
+)
+@pytest.mark.parametrize("budget", [32000, history.CLOUD_INPUT_TOKENS])
+def test_selected_task(page, selection, expected, budget):
+    state = catalog.AssistantCatalog.for_turn(
+        reviewed=set(),
+        context={"page_type": page, "selected_ids": selection},
+        direct_download=False,
+        input_budget=budget,
+        cloud_input_tokens=history.CLOUD_INPUT_TOKENS,
+    )
+    profile = state.initial_profile()
+    offered = {
+        entry["function"]["name"]
+        for entry in tools.tool_schemas(ADMIN, profile=profile)
+    }
+
+    assert ("diagnose_download_ingestion" in offered) == expected
+    assert not offered & catalog.TASK_ACTION_TOOLS
+    assert fixed_size(profile=profile) <= 24796
 
 
 def test_catalog_failure_recovery():

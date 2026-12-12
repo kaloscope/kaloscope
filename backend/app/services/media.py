@@ -31,6 +31,7 @@ from sanic import Sanic
 from sanic.log import logger
 from tortoise.exceptions import DoesNotExist, IntegrityError
 from tortoise.expressions import F, Q, RawSQL
+from tortoise.queryset import QuerySet
 from tortoise.transactions import atomic, in_transaction
 
 from app.core.config import KaloscopeConfig
@@ -2297,6 +2298,8 @@ class MediaItemService(BaseService[MediaItem], model=MediaItem):
     """The service class for all media item related operations."""
 
     HASH_READ_SIZE = 16 * 1024 * 1024  # 16MB
+    # exclude relations before ORM prefetch and keep their raw IDs out of responses
+    _FLAT_EXCLUDE = ("parent", "children", "lib", "parent_id", "lib_id")
 
     @staticmethod
     def visible_filter() -> Q:
@@ -2340,7 +2343,7 @@ class MediaItemService(BaseService[MediaItem], model=MediaItem):
                 "keyword": RawSQL('IFNULL("media_item"."title", "media_item"."name")')
             },
         )
-        return await cls.dump_page(page, exclude={"lib", "parent", "children"})
+        return await cls.dump_page(page, exclude=cls._FLAT_EXCLUDE)
 
     @classmethod
     async def ingest_reading_work(
@@ -4020,8 +4023,23 @@ class MediaItemService(BaseService[MediaItem], model=MediaItem):
             item = await cls.get_accessible(item.id, user)
         raise ContentError("content_changed")
 
+    @staticmethod
+    def visible_children(item_id: int, library_id: int) -> QuerySet[MediaItem]:
+        """Select visible children of an already authorized item in its own library.
+
+        Args:
+            item_id: Parent resolved through `get_accessible`.
+            library_id: Library of that parent.
+
+        Returns:
+            Query for full child details or a projection of their index fields.
+        """
+        return MediaItem.filter(parent_id=item_id, lib_id=library_id, visible=True)
+
     @classmethod
-    async def get_details(cls, id: int, user: UserInfo) -> dict[str, Any]:
+    async def get_details(
+        cls, id: int, user: UserInfo, *, include_children: bool = True
+    ) -> dict[str, Any]:
         """Build accessible details from current NFO, OPF or ComicInfo metadata.
 
         Keep reading tasks pending while any save or ingest workflow remains active,
@@ -4030,9 +4048,11 @@ class MediaItemService(BaseService[MediaItem], model=MediaItem):
         Args:
             id: Media item ID.
             user: Authenticated user with loaded library permissions.
+            include_children: Load full child records for clients that need them.
 
         Returns:
-            Details with current metadata and controlled source issues.
+            Details with current metadata and controlled source issues. The
+            `children` key is omitted when `include_children` is false.
 
         Raises:
             NotFoundException: If the item or its parent is unavailable.
@@ -4065,18 +4085,16 @@ class MediaItemService(BaseService[MediaItem], model=MediaItem):
                 nfo, source_error, invalid_fields = None, "content_changed", ()
             item = current
 
-        data = await cls.dump(item, exclude={"parent", "children"})
+        data = await cls.dump(item, exclude=("parent", "children", "parent_id"))
         data["parent"] = (
-            await cls.dump(item.parent, exclude={"parent", "children", "lib"})
+            await cls.dump(item.parent, exclude=cls._FLAT_EXCLUDE)
             if item.parent_id is not None and item.parent is not None
             else None
         )
-        children = await MediaItem.filter(
-            parent_id=id, lib_id=item.lib_id, visible=True
-        )
-        data["children"] = await cls.dump_list(
-            children, exclude={"parent", "children", "lib"}
-        )
+        if include_children:
+            data["children"] = await cls.dump_list(
+                cls.visible_children(id, item.lib_id), exclude=cls._FLAT_EXCLUDE
+            )
         data["lib_type"] = item.lib.lib_type
         data["media_type"] = (
             "text"

@@ -128,13 +128,16 @@ def context_size(messages: list[dict], schemas: Sequence[Mapping[str, object]]) 
     return len(dumps(messages)) + len(dumps(schemas))
 
 
-async def turn_messages(
-    turn: AssistantTurn, preset: AIProviderPreset | None = None
+def turn_messages(
+    turn: AssistantTurn,
+    calls: Sequence[AssistantToolCall],
+    preset: AIProviderPreset | None = None,
 ) -> list[dict]:
     """Render one stored turn with compact facts and explicit historical provenance.
 
     Args:
         turn: Authorized original conversation turn.
+        calls: Finished calls for this turn in execution order.
         preset: Provider compatibility mode. DeepSeek receives completed replies
             as historical data, not incomplete reasoning-bearing exchanges.
 
@@ -142,7 +145,6 @@ async def turn_messages(
         Historical messages and tool facts. Raw reasoning is neither persisted
         nor reconstructed; only active exchanges retain it for the protocol.
     """
-    calls = await AssistantToolCall.filter(turn_id=turn.id).exclude(status="running")
     facts = {
         "turn_id": turn.id,
         "page_context": turn.context,
@@ -740,11 +742,17 @@ async def prepare_context(
         if page:
             cursor = page[-1].id
 
+        readable = await AssistantSessionService.readable_turn_ids(page, user)
+        calls = await AssistantSessionService.calls_by_turn(
+            readable, include_running=False
+        )
         resources = set()
         for record in page:
-            if await AssistantSessionService.allowed(record.resource_ids, user):
+            if record.id in readable:
                 records.append(record)
-                rendered[record.id] = await turn_messages(record, preset)
+                rendered[record.id] = turn_messages(
+                    record, calls.get(record.id, ()), preset
+                )
                 resources.update(record.resource_ids)
 
         await AssistantSessionService.record_resources(
