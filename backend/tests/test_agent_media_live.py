@@ -407,6 +407,96 @@ def test_plan_transfers(tmp_path, monkeypatch, question):
     asyncio.run(run())
 
 
+def test_download_errors(tmp_path, monkeypatch):
+    async def run():
+        async with library_session(tmp_path, monkeypatch) as (app, _, lib, ask):
+            message = "D-482: previous tracker timeout"
+            _, task = await plan_task(
+                lib, last_transfer_failed=True, transfer_pending=True, error_msg=message
+            )
+            before = await DownloadTask.all().values()
+            context = {
+                "page_type": "completed_downloads",
+                "route": "/downloads/completed",
+                "selected_ids": [task.id],
+            }
+
+            tools, text = await ask(
+                context,
+                "separate-errors",
+                "只读核对选中的下载。只返回一个 JSON 对象，键名为下载器报错、"
+                "转存阶段、转存报错。报错填各自保存的原文，没有记录填 null，"
+                "阶段填入库诊断的英文原值。不要猜测原因。",
+            )
+
+            assert any(
+                name == "get_download_task" and row["id"] == task.id
+                for name, row in tools
+            )
+            diagnosis = next(
+                row
+                for name, row in tools
+                if name == "diagnose_download_ingestion"
+                and row.get("task_id") == task.id
+            )
+            assert "transfer_failure_reason" in diagnosis["missing_evidence"]
+            remote = await call(
+                app, "diagnose_download_ingestion", {"query": {"task_id": task.id}}
+            )
+            assert diagnosis == remote["structuredContent"]
+            assert loads(text[text.index("{") : text.rindex("}") + 1]) == {
+                "下载器报错": message,
+                "转存阶段": "transfer_failed",
+                "转存报错": None,
+            }
+            assert await DownloadTask.all().values() == before
+
+    asyncio.run(run())
+
+
+def test_selected_transfers(tmp_path, monkeypatch):
+    async def run():
+        async with library_session(tmp_path, monkeypatch) as (_, _, lib, ask):
+            _, failed = await plan_task(lib, last_transfer_failed=True)
+            shared = {
+                "name": failed.name,
+                "dir": failed.dir,
+                "downloader_id": failed.downloader_id,
+                "state": "completed",
+                "transfer_lib": lib,
+                "transfer_method": "copy",
+            }
+            await DownloadTask.create(**shared)
+            pending = await DownloadTask.create(**shared, transfer_pending=True)
+            before = await DownloadTask.all().values()
+            context = {
+                "page_type": "completed_downloads",
+                "route": "/downloads/completed",
+                "selected_ids": [pending.id, failed.id],
+            }
+
+            tools, text = await ask(
+                context,
+                "selected-transfers",
+                "只核对我勾选的两个下载的入库记录，不要重试。"
+                "按任务 ID 升序，只返回包含两个字符串的 JSON 数组，"
+                "每个字符串是一个任务的诊断阶段英文原值。",
+            )
+
+            assert {
+                row["task_id"]
+                for name, row in tools
+                if name == "diagnose_download_ingestion" and row.get("task_id")
+            } == {failed.id, pending.id}
+            assert loads(text[text.index("[") : text.rindex("]") + 1]) == [
+                "transfer_failed",
+                "transfer_pending",
+            ]
+            assert await DownloadTask.all().values() == before
+
+    asyncio.run(run())
+
+
 def test_compacted_progress(tmp_path, monkeypatch):
     async def run():
         async with library_session(tmp_path, monkeypatch) as (app, user, lib, ask):

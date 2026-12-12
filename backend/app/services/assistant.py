@@ -707,8 +707,25 @@ class AssistantService:
             cloud_input_tokens=CLOUD_INPUT_TOKENS,
         )
         schemas = tool_schemas(user, profile=catalog.initial_profile())
+        system_prompt = SYSTEM_PROMPT
+        if catalog.selected_task and {
+            "diagnose_download_ingestion",
+            "get_download_task",
+        } <= {entry["function"]["name"] for entry in schemas}:
+            system_prompt += (
+                "\nFor selected downloads, use diagnose_download_ingestion alone "
+                "for transfer and indexing questions. Other tools cannot recover "
+                "missing transfer evidence. Only use get_download_task for "
+                "download details."
+            )
+            if len((current_context or {}).get("selected_ids", [])) > 1:
+                system_prompt += (
+                    " For each selection, match by task_id even when titles repeat. "
+                    "Sort by task_id when requested, independently of selection "
+                    "and result order."
+                )
         schema_budget = MAX_FIXED_BYTES - len(
-            dumps([{"role": "system", "content": SYSTEM_PROMPT}])
+            dumps([{"role": "system", "content": system_prompt}])
         )
 
         # only a server-confirmed editable designer receives saveable direct edits
@@ -729,7 +746,7 @@ class AssistantService:
 
         yield AssistantEvent(event="compacting", data={"active": True})
         messages, usage, compacted = await prepare_context(
-            client, turn, user, SYSTEM_PROMPT, schemas, provider.preset
+            client, turn, user, system_prompt, schemas, provider.preset
         )
         usage_reported = any(usage.values())
         yield AssistantEvent(
@@ -852,7 +869,7 @@ class AssistantService:
                         client,
                         turn,
                         user,
-                        SYSTEM_PROMPT,
+                        system_prompt,
                         request_schemas,
                         provider.preset,
                         continuation,
@@ -882,7 +899,7 @@ class AssistantService:
                         client,
                         turn,
                         user,
-                        SYSTEM_PROMPT,
+                        system_prompt,
                         request_schemas,
                         provider.preset,
                         continuation,

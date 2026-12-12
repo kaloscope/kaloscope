@@ -321,6 +321,41 @@ def test_logs_without_navigation(monkeypatch, with_context):
     assert events[-1].event == "done"
 
 
+@pytest.mark.parametrize(
+    ("page", "selection", "guided"),
+    [
+        ("completed_downloads", [5], True),
+        ("active_downloads", [5, 8], True),
+        ("completed_downloads", [], False),
+        ("workflows", [5], False),
+    ],
+)
+def test_ingestion_guidance(monkeypatch, page, selection, guided):
+    requests = []
+
+    def handler(request):
+        requests.append(json.loads(request.content))
+        return response([chunk({"role": "assistant", "content": "Done"}, "stop")])
+
+    configure(monkeypatch, handler)
+    turn = make_turn(
+        "只查询记录", context={"page_type": page, "selected_ids": selection}
+    )
+    events = asyncio.run(collect(turn))
+
+    assert events[-1].event == "done"
+    body = requests[0]
+    assert body["messages"][-1] == {"role": "user", "content": turn.prompt}
+    hint = body["messages"][0]["content"].removeprefix(service.SYSTEM_PROMPT)
+    if guided:
+        assert "diagnose_download_ingestion" in hint
+        assert "get_download_task" in hint
+        assert ("order" in hint) == (len(selection) > 1)
+        assert history.context_size(body["messages"], body["tools"]) <= 24796
+    else:
+        assert not hint
+
+
 def test_access_before_provider(monkeypatch):
     provider = AsyncMock()
     allowed = AsyncMock(return_value=False)
