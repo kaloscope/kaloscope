@@ -10,7 +10,7 @@ from pydantic import ValidationError
 
 from app.core.ai.tools import available_tools, execute_tool
 from app.models.ai import AIModelSelection
-from app.models.assistant import ConversationCreate
+from app.models.assistant import AssistantToolCall, ConversationCreate
 from app.models.download import DownloadPlanAttempt, DownloadTask
 from app.models.media import MediaChangeReceipt, MediaEvent, MediaItem, MediaLib
 from app.models.user import HistoryQuery, UserHistory
@@ -83,11 +83,12 @@ async def library_session(tmp_path, monkeypatch):
             assert not await MediaChangeReceipt.all().exists()
 
 
-async def series(lib):
+async def series(lib, *, second=(17,)):
     """Seed a season with gaps, two editions, a special and a second season.
 
     Args:
         lib: Isolated TV library.
+        second: Episode numbers indexed in season two.
 
     Returns:
         Series and its first season's eighth episode.
@@ -96,7 +97,8 @@ async def series(lib):
         lib=lib, dir=lib.dir, path=f"{lib.dir}/Lantern", name="Lantern", title="Lantern"
     )
     episodes = [(1, n, "A") for n in range(1, 25) if n not in (3, 17)]
-    episodes.extend([(1, 10, "B"), (0, 3, "SP"), (2, 17, "B")])
+    episodes.extend([(1, 10, "B"), (0, 3, "SP")])
+    episodes.extend((2, n, "B") for n in second)
     for season, number, edition in episodes:
         name = f"Lantern S{season:02}E{number:02}-{edition}.mkv"
         await MediaItem.create(
@@ -134,9 +136,69 @@ def test_season(tmp_path, monkeypatch, question, expected):
                         seen.update(row["id"] for row in data["data"])
                     elif data["section"] == "summary":
                         seen.update(row["id"] for row in data["children"]["items"])
-            assert seen == set(
-                await MediaItem.filter(parent=show).values_list("id", flat=True)
+            required = set(
+                await MediaItem.filter(parent=show, season=1).values_list(
+                    "id", flat=True
+                )
             )
+            assert (
+                required
+                <= seen
+                <= set(await MediaItem.filter(parent=show).values_list("id", flat=True))
+            )
+            arrays = re.findall(r"\[\s*\d+(?:\s*,\s*\d+)*\s*\]", text)
+            assert [loads(array) for array in arrays] == [expected]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("season", "length", "expected"),
+    [
+        (2, "共 6 集", [1, 4, 6]),
+        (2, "总集数未知，只核对已入库首尾集之间的缺口", [4]),
+        (3, "共 3 集", [1, 2, 3]),
+    ],
+    ids=["ends", "unknown", "absent"],
+)
+def test_season_bounds(tmp_path, monkeypatch, season, length, expected):
+    async def run():
+        async with library_session(tmp_path, monkeypatch) as (_, _, lib, ask):
+            show, _ = await series(lib, second=(2, 3, 5))
+
+            tools, text = await ask(
+                DASHBOARD,
+                "bounds",
+                f"《Lantern》第 {season} 季{length}。按库内索引核对这一季缺哪些集。"
+                "只用一个 JSON 整数数组回答，按集号升序排列。",
+            )
+
+            pages = [
+                data
+                for name, data in tools
+                if name == "get_media_item"
+                and data["item_id"] == show.id
+                and data["section"] == "children"
+            ]
+            assert pages
+            seen = {
+                row["episode"]
+                for page in pages
+                for row in page["data"]
+                if row["season"] == season
+            }
+            if season == 2:
+                assert seen == {2, 3, 5}
+            else:
+                calls = await AssistantToolCall.filter(
+                    name="get_media_item", status="complete"
+                ).values_list("arguments", flat=True)
+                assert any(
+                    (params := loads(args)).get("season") == season
+                    and params["item_id"] == show.id
+                    for args in calls
+                )
+                assert not seen and any(page["total"] == 0 for page in pages)
             arrays = re.findall(r"\[\s*\d+(?:\s*,\s*\d+)*\s*\]", text)
             assert [loads(array) for array in arrays] == [expected]
 

@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from itertools import product
 from types import SimpleNamespace
 from typing import cast
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from jsonschema import Draft202012Validator
@@ -268,6 +268,44 @@ def test_catalog_failure_recovery():
     assert names(schemas) == catalog.BATCH_FOCUS
 
 
+@pytest.mark.parametrize("selected", [False, True])
+def test_ingestion_after_media(selected):
+    state = catalog.AssistantCatalog(selected_task=selected)
+    schemas = tools.tool_schemas(ADMIN, profile=state.initial_profile())
+    steps = [] if selected else [("list_download_tasks", True)]
+    steps.extend(
+        [
+            ("list_media_items", True),
+            ("review_media_batch", True),
+            ("review_media_batch", False),
+        ]
+    )
+
+    for name, ok in steps:
+        assert name in {entry["function"]["name"] for entry in schemas}
+        schemas = state.on_tool_result(
+            name,
+            {"ok": ok, "data": {}},
+            build=lambda profile: tools.tool_schemas(ADMIN, profile=profile),
+            schemas=schemas,
+            answer_only=False,
+            subscription_answer=False,
+            allow_answer_tool=lambda _name, _sub: True,
+            schema_budget=24796
+            - history.context_size([{"role": "system", "content": SYSTEM_PROMPT}], []),
+        )
+        offered = {entry["function"]["name"] for entry in schemas}
+        assert "diagnose_download_ingestion" in offered
+        if selected or state.batch:
+            assert not offered & catalog.TASK_ACTION_TOOLS
+        assert (
+            history.context_size(
+                [{"role": "system", "content": SYSTEM_PROMPT}], schemas
+            )
+            <= 24796
+        )
+
+
 def test_catalog_profile_immutable():
     allowed = {"review_media_batch"}
     profile = catalog.CatalogProfile(media_change=allowed)
@@ -299,6 +337,28 @@ def test_batch_delete_mode():
         tools.BatchReview.model_validate({**change, "delete_files": False}).delete_files
         is False
     )
+
+
+def test_schema_isolation(monkeypatch):
+    generate = Mock(wraps=tools.IndexerSearch.model_json_schema)
+    monkeypatch.setattr(tools.IndexerSearch, "model_json_schema", generate)
+    tools._parameter_schema.cache_clear()
+    first = {
+        tool["function"]["name"]: tool["function"]
+        for tool in tools.tool_schemas(ADMIN, plan_authoring=True)
+    }
+    first["search_indexer"]["parameters"]["properties"].pop("sources")
+
+    second = {
+        tool["function"]["name"]: tool["function"]
+        for tool in tools.tool_schemas(ADMIN, plan_authoring=True, plan_only=True)
+    }
+
+    generate.assert_called_once_with()
+    assert "sources" in second["search_indexer"]["parameters"]["properties"]
+    assert "get_media_item" in first and "get_media_item" not in second
+    reader = cast(UserInfo, SimpleNamespace(role=UserRole.USER))
+    assert tools.tool_schemas(reader, plan_authoring=True) == []
 
 
 def test_compact_schemas():

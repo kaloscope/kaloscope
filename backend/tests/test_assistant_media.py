@@ -467,6 +467,10 @@ def test_season_coverage(tmp_path):
             while True:
                 response = await mcp_call(app, "list_media_children", filters)
                 data = response["structuredContent"]
+                chat = await call(
+                    "get_media_item", {**filters, "section": "children"}, user
+                )
+                assert chat["data"] == data
                 assert data["total"] == 25
                 assert data["season_coverage"] == [first]
                 assert data["offset"] == len(episodes)
@@ -490,12 +494,127 @@ def test_season_coverage(tmp_path):
                     app, "list_media_children", {"item_id": show.id, "season": season}
                 )
                 facts = result["structuredContent"]
+                chat = await call(
+                    "get_media_item", {"item_id": show.id, "season": season}, user
+                )
+                assert chat["data"] == facts
                 assert [row["episode"] for row in facts["data"]] == expected
                 assert facts["next_offset"] is None
                 assert "season_coverage" not in facts
 
             with pytest.raises(ForbiddenException):
                 await mcp_call(app, "list_media_children", filters, token="reader")
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"season": -1},
+        {"season": True},
+        {"season": 2**53},
+        {"season": 0, "section": "summary"},
+        {"season": 1, "section": "metadata"},
+        {"season": 1, "field": "plot"},
+    ],
+)
+def test_invalid_season(arguments):
+    result = asyncio.run(call("get_media_item", {"item_id": 1, **arguments}))
+    assert result["error"]["code"] == "bad_request"
+
+
+def test_season_audit(tmp_path):
+    async def run():
+        async with application() as app:
+            lib = await MediaLib.create(
+                name="TV", dir=str(tmp_path / "series"), priority=1, lib_type="tv_show"
+            )
+            movies = await MediaLib.create(
+                name="Movies",
+                dir=str(tmp_path / "movies"),
+                priority=2,
+                lib_type="movie",
+            )
+            show = await MediaItem.create(
+                lib=lib, name="Series", dir=lib.dir, path=f"{lib.dir}/Series"
+            )
+            movie = await MediaItem.create(
+                lib=movies, name="Movie", dir=movies.dir, path=f"{movies.dir}/Movie"
+            )
+            for index, episode in enumerate([2, 3, 3, 5, 9, None, 0, 1, 4]):
+                child = await MediaItem.create(
+                    lib=movies if episode == 4 else lib,
+                    parent=show,
+                    name=str(index),
+                    dir=show.path,
+                    path=f"{show.path}/{index}",
+                    season=2,
+                    episode=episode,
+                    visible=episode != 1,
+                )
+            args = {"item_id": show.id, "season": 2, "episode_count": 6, "limit": 2}
+            tool = "get_season_coverage"
+            first = await mcp_call(app, tool, args)
+
+            assert first["structuredContent"] == {
+                "item_id": show.id,
+                "library_id": lib.id,
+                "season": 2,
+                "episode_count": 6,
+                "first_episode": 2,
+                "last_episode": 9,
+                "indexed_count": 4,
+                "outside_count": 1,
+                "unnumbered_files": 2,
+                "multiple_files_count": 1,
+                "multiple_files": [3],
+                "missing_count": 3,
+                "missing": [1, 4],
+                "offset": 0,
+                "next_offset": 2,
+            }
+            second = await mcp_call(app, tool, {**args, "offset": 2})
+            assert second["structuredContent"]["missing"] == [6]
+            assert second["structuredContent"]["next_offset"] is None
+            for item in (movie, child):
+                assert (await mcp_call(app, tool, {**args, "item_id": item.id}))[
+                    "isError"
+                ]
+            with pytest.raises(ForbiddenException):
+                await mcp_call(app, tool, args, token="reader")
+            await MediaItem.filter(id=show.id).update(visible=False)
+            assert (await mcp_call(app, tool, args))["isError"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("season", "total", "offset", "count", "missing", "following"),
+    [
+        (1, None, 0, 0, [], None),
+        (1, 10, 0, 0, [], None),
+        (1, 15, 0, 3, [13, 14, 15], None),
+        (2, None, 0, None, [], None),
+        (2, 5, 0, 5, [1, 2, 3], 3),
+        (2, 5, 5, 5, [], None),
+        (2, 10**9, 10**9 - 2, 10**9, [10**9 - 1, 10**9], None),
+    ],
+)
+def test_season_bounds(tmp_path, season, total, offset, count, missing, following):
+    async def run():
+        async with media(tmp_path) as data:
+            async with measure_reads() as reads:
+                facts = await queries.season_audit(
+                    data.show.id, season, total, offset, 3, ADMIN
+                )
+
+            assert 0 < reads["selects"] <= 2
+            assert facts["missing_count"] == count
+            assert facts["missing"] == missing
+            assert facts["next_offset"] == following
+            assert facts["outside_count"] == (2 if total == 10 else 0)
+            assert facts["first_episode"] == (1 if season == 1 else None)
 
     asyncio.run(run())
 

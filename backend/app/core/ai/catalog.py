@@ -338,7 +338,11 @@ def is_tool_visible(name: str, profile: CatalogProfile) -> bool:
     ):
         return False
 
-    if profile.batch and name not in BATCH_FOCUS:
+    if (
+        profile.batch
+        and name not in BATCH_FOCUS
+        and name != "diagnose_download_ingestion"
+    ):
         return False
     if (
         profile.plan_only
@@ -464,6 +468,22 @@ class AssistantCatalog:
             batch=self.batch,
         )
 
+    def _media_profile(self, *, batch: bool = False) -> CatalogProfile:
+        """Keep a selected or recently queried task available for diagnosis.
+
+        Args:
+            batch: Narrow the catalog to library and file operations.
+
+        Returns:
+            A media profile retaining the read-only task lookup without carrying
+            download action tools into the focused catalog.
+        """
+        return CatalogProfile(
+            media_change=True,
+            selected_task=self.selected_task or self.task_action,
+            batch=batch,
+        )
+
     def _plan_profile(self) -> CatalogProfile:
         """Build the plan-authoring profile with current prerequisite flags.
 
@@ -582,7 +602,7 @@ class AssistantCatalog:
             if self.workspace:
                 return build(CatalogProfile(workspace=True))
             if self.batch:
-                return build(CatalogProfile(batch=True))
+                return build(self._media_profile(batch=True))
             return schemas
 
         data = result["data"]
@@ -660,7 +680,7 @@ class AssistantCatalog:
         }:
             # scans and rescrapes follow reading the current media
             self.media_change = True
-            schemas = unlock(CatalogProfile(media_change=True))
+            schemas = unlock(self._media_profile())
 
         if name == "get_workflow_reference" and data.get("topic") in RECIPE_TOPICS:
             # keep full domain catalogs for ordinary turns, focus recipe builds
@@ -685,7 +705,7 @@ class AssistantCatalog:
             schemas = build(CatalogProfile(workspace=True))
         elif self.batch:
             # a plan and its samples need the room other tools would take
-            schemas = build(CatalogProfile(batch=True))
+            schemas = build(self._media_profile(batch=True))
 
         if name == "search_indexer" and not self.plan_only:
             schemas = build(CatalogProfile(domain="search"))

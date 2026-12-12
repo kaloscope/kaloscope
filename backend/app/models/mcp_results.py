@@ -756,6 +756,38 @@ class SeasonCoverage(Result):
     )
 
 
+class SeasonAudit(Result):
+    """Compare a TV season with a known length or its observed endpoints."""
+
+    item_id: PositiveInt
+    library_id: PositiveInt
+    season: PositiveInt
+    episode_count: PositiveInt | None = Field(
+        description="Caller-supplied total. Null means only internal gaps are checked."
+    )
+    first_episode: PositiveInt | None
+    last_episode: PositiveInt | None
+    indexed_count: int = Field(description="Distinct positive episode numbers.")
+    outside_count: int = Field(
+        description="Distinct indexed numbers above the supplied total."
+    )
+    unnumbered_files: int = Field(
+        description="Files without a positive episode number."
+    )
+    multiple_files_count: int
+    multiple_files: list[int] = Field(
+        description="First 20 numbers with multiple visible files, including outliers."
+    )
+    missing_count: int | None = Field(
+        description="Unindexed numbers in the checked range, or null if unknown."
+    )
+    missing: list[int] = Field(description="Ascending page of missing episode numbers.")
+    offset: int
+    next_offset: int | None = Field(
+        description="Next missing offset or null at the end."
+    )
+
+
 class MediaChild(Result):
     """Describe one visible child without file paths or metadata snapshots."""
 

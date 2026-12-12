@@ -29,6 +29,7 @@ from app.core.ai.queries import (
     download_plans,
     download_task_details,
     media_children,
+    season_audit,
     season_coverage,
     trial_run,
 )
@@ -107,6 +108,7 @@ from app.models.mcp_results import (
     ProviderResult,
     ReplacementResult,
     ScheduleReviewResult,
+    SeasonAudit,
     TaskActionReviewResult,
     WatchProgressResult,
     WorkflowDetails,
@@ -1865,7 +1867,11 @@ def create_server() -> MCPServer:
         ] = None,
         offset: Annotated[
             int,
-            Field(ge=0, strict=True, description="Zero-based filtered child offset."),
+            Field(
+                ge=0,
+                strict=True,
+                description="Zero-based child offset. Reset when changing season.",
+            ),
         ] = 0,
         limit: Annotated[
             int,
@@ -1892,6 +1898,65 @@ def create_server() -> MCPServer:
         return MediaChildPage.model_validate(
             await _read(
                 media_children(item_id, offset, limit, _user(ctx), season=season)
+            )
+        )
+
+    @server.tool(
+        access="read",
+        description=(
+            "Check one TV season for missing numbers and multiple files. Supply "
+            "a known total to check 1 through that total, even for an empty season. "
+            "Otherwise check only internal gaps. Index evidence cannot prove release."
+        ),
+    )
+    async def get_season_coverage(
+        ctx: Context,
+        item_id: Annotated[
+            _ResourceID,
+            Field(le=2**53 - 1, description="TV series ID from `list_media_items`."),
+        ],
+        season: Annotated[
+            _ResourceID, Field(le=2**53 - 1, description="Positive season number.")
+        ],
+        episode_count: Annotated[
+            int | None,
+            Field(
+                ge=1,
+                le=2**53 - 1,
+                strict=True,
+                description="Known episode total. Never infer it from the index.",
+            ),
+        ] = None,
+        offset: Annotated[
+            int,
+            Field(
+                ge=0, le=2**53 - 1, strict=True, description="Missing numbers to skip."
+            ),
+        ] = 0,
+        limit: Annotated[
+            int,
+            Field(ge=1, le=100, strict=True, description="Missing numbers per page."),
+        ] = 20,
+    ) -> SeasonAudit:
+        """Read season evidence from the visible library index.
+
+        Args:
+            ctx: Authenticated MCP context.
+            item_id: Top-level TV series.
+            season: Numbered season to check.
+            episode_count: Known length of a season starting at episode `1`.
+            offset: Zero-based position within missing numbers.
+            limit: Maximum length of the missing number page.
+
+        Returns:
+            Season counts, repeated number samples and a page of missing numbers.
+
+        Raises:
+            ToolError: If the item is inaccessible or is not a TV series.
+        """
+        return SeasonAudit.model_validate(
+            await _read(
+                season_audit(item_id, season, episode_count, offset, limit, _user(ctx))
             )
         )
 

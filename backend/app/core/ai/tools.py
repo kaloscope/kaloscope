@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import cache
 from typing import Annotated, Any, Literal, Self, cast
 from uuid import UUID
 
@@ -441,8 +442,27 @@ class MediaItemQuery(ToolArguments):
     item_id: ResourceID
     section: Literal["summary", "metadata", "children"] = "summary"
     field: str | None = Field(default=None, max_length=128, description="Metadata key")
+    season: int | None = Field(default=None, ge=0, le=SAFE_INTEGER, strict=True)
     offset: int = Field(default=0, ge=0, strict=True)
     limit: int = Field(default=20, ge=1, le=2000, strict=True)
+
+    @model_validator(mode="after")
+    def check_season(self) -> Self:
+        """Apply a season only to indexed children.
+
+        Returns:
+            The query with an implicit child section for a season-only request.
+
+        Raises:
+            ValueError: If an explicit section or metadata key conflicts.
+        """
+        if self.season is not None:
+            if self.field is not None or (
+                "section" in self.model_fields_set and self.section != "children"
+            ):
+                raise ValueError("Use season only with section=children.")
+            self.section = "children"
+        return self
 
 
 class DownloadList(ToolArguments):
@@ -727,7 +747,8 @@ TOOLS = (
     ),
     AssistantTool(
         "ask_user",
-        "Collect missing choices; plan_ids for ambiguous plans. Ask alone.",
+        "Ask alone for missing choices. Use plan_ids for ambiguous plans. "
+        "For subscription releases use validate_download_plan instead.",
         AskUser,
     ),
     AssistantTool(
@@ -746,7 +767,8 @@ TOOLS = (
     ),
     AssistantTool(
         "search_indexer",
-        "Preview (10s/page<=20). For one download use sources=true; offer choices.",
+        "External search (10s/page<=20). Skip for local checks. "
+        "For one download use sources=true and offer choices.",
         IndexerSearch,
     ),
     AssistantTool(
@@ -756,7 +778,8 @@ TOOLS = (
     ),
     AssistantTool(
         "validate_download_plan",
-        "Check plan/sample without execution; return editor settings/request_id.",
+        "Check plan/sample without execution. For subscriptions, ask about "
+        "release and destination together via this tool.",
         DownloadPlanCheck,
     ),
     AssistantTool(
@@ -882,25 +905,23 @@ TOOLS = (
     ),
     AssistantTool(
         "list_media_libraries",
-        "Library roots, types, bindings and scan state. Read before "
-        "review_library_scan.",
+        "Roots, types, bindings, scan state. Unlocks review_library_scan in media.",
         MediaLibraryList,
     ),
     AssistantTool(
         "list_media_items",
-        "Page indexed titles. Without path: top-level works. Check actual folders "
-        "via review_media_batch.",
+        "Top-level unless path set. Folders via review_media_batch.",
         MediaItemList,
     ),
     AssistantTool(
         "get_watch_progress",
-        "My last watched video, episode and progress by title keyword or item_id.",
+        "Latest position only. Never infer earlier completions.",
         WatchProgressQuery,
     ),
     AssistantTool(
         "get_media_item",
-        "Summary or page metadata/children (season gaps, multiple files). "
-        "offset/limit in chars or items, max 2000.",
+        "Page metadata/children. Keep season across pages (0 specials). "
+        "indexed_count=distinct episodes. End gaps need known totals.",
         MediaItemQuery,
     ),
     AssistantTool(
@@ -911,8 +932,8 @@ TOOLS = (
     ),
     AssistantTool(
         "get_download_task",
-        "Task status, bytes, bytes/s, 0-100%, updated time, error (offset/limit). "
-        "For ingestion use diagnose_download_ingestion. No polling.",
+        "Saved status, bytes, bytes/s, 0-100%, time, paged error. "
+        "Verify transfers via diagnose_download_ingestion.",
         DownloadDetails,
     ),
     AssistantTool(
@@ -1133,6 +1154,28 @@ def compact_schema(value: Any, definitions: dict | None = None) -> Any:
     return value
 
 
+@cache
+def _parameter_schema(arguments: type[BaseModel]) -> bytes:
+    """Cache only the immutable schema for a registered argument model.
+
+    Args:
+        arguments: Full or brief argument model selected for a visible tool.
+
+    Returns:
+        Compact JSON bytes to decode before applying turn-specific changes.
+    """
+    parameters = compact_schema(arguments.model_json_schema())
+    parameters.pop("description", None)
+    encoded = dumps(parameters)
+    definitions = {
+        name: value
+        for name, value in parameters.get("$defs", {}).items()
+        if value.get("type") in {"string", "integer", "number", "boolean"}
+        or encoded.count(dumps(f"#/$defs/{name}")) == 1
+    }
+    return dumps(compact_schema(parameters, definitions))
+
+
 def tool_schemas(
     user: UserInfo,
     *,
@@ -1200,19 +1243,8 @@ def tool_schemas(
         if not is_tool_visible(tool.name, active):
             continue
         short = tool.brief is not None and not active.batch
-        parameters = compact_schema(
-            (tool.brief if short else tool.arguments).model_json_schema()
-        )
-        parameters.pop("description", None)
+        arguments = tool.brief if short else tool.arguments
         description = (tool.brief_description if short else None) or tool.description
-        encoded = dumps(parameters)
-        definitions = {
-            name: value
-            for name, value in parameters.get("$defs", {}).items()
-            if value.get("type") in {"string", "integer", "number", "boolean"}
-            or encoded.count(dumps(f"#/$defs/{name}")) == 1
-        }
-        parameters = compact_schema(parameters, definitions)
 
         schemas.append(
             {
@@ -1220,7 +1252,7 @@ def tool_schemas(
                 "function": {
                     "name": tool.name,
                     "description": description,
-                    "parameters": parameters,
+                    "parameters": loads(_parameter_schema(arguments)),
                 },
             }
         )

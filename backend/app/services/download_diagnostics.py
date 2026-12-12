@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Self
 
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt, model_validator
-from tortoise.expressions import Q
+from tortoise.expressions import Case, Q, Subquery, When
 
 from app.core.dl.access import ADMIN_PREVIEW
 from app.core.dl.driver import DownloadState
@@ -18,6 +18,7 @@ from app.models.download import (
 from app.models.flow import GraphState
 from app.models.media import MediaEvent, MediaItem
 from app.models.user import UserInfo
+from app.services.media import MediaItemService
 
 
 class IngestionQuery(BaseModel):
@@ -56,6 +57,7 @@ async def task_evidence(task: DownloadTask, page: int = 1) -> dict:
 
     Returns:
         Transfer, index, and pending event evidence without exposing source URLs.
+        Report an indexed child only if its parent is visible in the same library.
     """
     targets = list(dict.fromkeys((task.transfer_targets or {}).values()))
     paths = targets[(page - 1) * 25 : page * 25]
@@ -109,9 +111,11 @@ async def task_evidence(task: DownloadTask, page: int = 1) -> dict:
         missing.append("transfer_destinations")
     result["missing_evidence"] = missing
     if paths and task.transfer_lib_id:
-        rows = await MediaItem.filter(
-            lib_id=task.transfer_lib_id, path__in=paths
-        ).values("id", "path", "visible", "index_state")
+        matches = MediaItem.filter(lib_id=task.transfer_lib_id, path__in=paths)
+        visible = matches.filter(MediaItemService.visible_filter()).values("id")
+        rows = await matches.annotate(
+            accessible=Case(When(id__in=Subquery(visible), then=True), default=False)
+        ).values("id", "path", "accessible", "index_state")
         indexed = {row["path"]: row for row in rows}
         events = (
             await MediaEvent.filter(
@@ -131,7 +135,7 @@ async def task_evidence(task: DownloadTask, page: int = 1) -> dict:
             row = indexed.get(path)
             state = "event_pending" if pending[path] else "no_index_record"
             if row:
-                state = "indexed" if row["visible"] else "hidden"
+                state = "indexed" if row["accessible"] else "hidden"
             destinations.append(
                 {
                     "filename": Path(path).name[:256],

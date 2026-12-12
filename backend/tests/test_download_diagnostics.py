@@ -82,24 +82,35 @@ def test_trace(monkeypatch):
                 transfer_lib_id=first.id,
                 transfer_targets={str(i): path for i, path in enumerate(paths)},
             )
-            await MediaItem.create(
+            visible = await MediaItem.create(
                 lib=first, dir=first.dir, path=paths[0], name="Known"
             )
-            await MediaItem.create(
+            hidden = await MediaItem.create(
                 lib=first, dir=first.dir, path=paths[1], name="Hidden", visible=False
             )
-            await MediaItem.create(
+            foreign = await MediaItem.create(
                 lib=second, dir=second.dir, path=paths[2], name="Other"
             )
+            for index, parent in enumerate((visible, hidden, foreign), start=4):
+                await MediaItem.create(
+                    lib=first,
+                    parent=parent,
+                    dir=first.dir,
+                    path=paths[index],
+                    name=str(index),
+                )
             await MediaEvent.create(lib=first, src_path=paths[3], event_type="created")
             facts = await diagnose_ingestion(task_query, owner)
             assert facts["stage"] == "transfer_recorded" and facts["next_page"] == 2
             assert len(facts["targets"]) == 25
-            assert [dest["state"] for dest in facts["targets"][:4]] == [
+            assert [dest["state"] for dest in facts["targets"][:7]] == [
                 "indexed",
                 "hidden",
                 "no_index_record",
                 "event_pending",
+                "indexed",
+                "hidden",
+                "hidden",
             ]
             assert facts["targets"][3]["pending_events"] == ["created"]
             assert b"/synthetic/" not in dumps(facts) and b"magnet:" not in dumps(facts)

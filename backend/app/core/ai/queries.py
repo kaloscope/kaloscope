@@ -1,7 +1,8 @@
 """Project workflow, media, and download records into bounded assistant facts."""
 
+from bisect import bisect_right
 from collections import Counter, defaultdict
-from itertools import islice, pairwise
+from itertools import chain
 from typing import Any, Literal
 
 from sanic import Sanic
@@ -9,7 +10,7 @@ from sanic import Sanic
 from app.core.ai.documents import graph_summary, value_summary
 from app.core.dl.access import ADMIN_PREVIEW
 from app.core.dl.driver import DownloadState
-from app.core.exceptions import NotFoundException
+from app.core.exceptions import BadRequestException, NotFoundException
 from app.core.flow.outputs import check_output
 from app.core.media.watcher import LibWatcher
 from app.models.download import (
@@ -726,6 +727,36 @@ async def _child_facts(
     return rows
 
 
+def _missing_episodes(
+    numbers: list[int], first: int, last: int, offset: int, limit: int
+) -> list[int]:
+    """Page a gap list without iterating across skipped episode numbers.
+
+    Args:
+        numbers: Sorted distinct positive episode numbers.
+        first: Inclusive start at `1` or the first indexed number.
+        last: Inclusive end, possibly before some indexed numbers.
+        offset: Number of missing episodes to skip.
+        limit: Maximum number of missing episodes to return.
+
+    Returns:
+        Ascending page of unindexed numbers within the specified bounds.
+    """
+    page = []
+    start = first
+    for number in chain(numbers, (last + 1,)):
+        stop = min(number, last + 1)
+        width = stop - start
+        if offset < width:
+            begin = start + offset
+            page.extend(range(begin, min(stop, begin + limit - len(page))))
+        offset = max(0, offset - width)
+        if len(page) == limit or number >= last:
+            break
+        start = number + 1
+    return page
+
+
 def season_coverage(children: list[dict]) -> list[dict]:
     """Find internal gaps and repeated episode numbers in the visible index.
 
@@ -747,8 +778,6 @@ def season_coverage(children: list[dict]) -> list[dict]:
     for season, counts in sorted(seasons.items()):
         numbers = sorted(counts)
         duplicates = [n for n in numbers if counts[n] > 1]
-        # never materialize a range sized by an untrusted episode number
-        gaps = (n for left, right in pairwise(numbers) for n in range(left + 1, right))
         coverage.append(
             {
                 "season": season,
@@ -756,12 +785,85 @@ def season_coverage(children: list[dict]) -> list[dict]:
                 "last_episode": numbers[-1],
                 "indexed_count": len(numbers),
                 "gap_count": numbers[-1] - numbers[0] + 1 - len(numbers),
-                "gaps": list(islice(gaps, EPISODE_SAMPLE)),
+                "gaps": _missing_episodes(
+                    numbers, numbers[0], numbers[-1], 0, EPISODE_SAMPLE
+                ),
                 "multiple_files_count": len(duplicates),
                 "multiple_files": duplicates[:EPISODE_SAMPLE],
             }
         )
     return coverage
+
+
+async def season_audit(
+    item_id: int,
+    season: int,
+    episode_count: int | None,
+    offset: int,
+    limit: int,
+    user: UserInfo,
+) -> dict:
+    """Compare a show's indexed episodes with a supplied or observed range.
+
+    Args:
+        item_id: Top-level series in a TV library.
+        season: Positive season number, excluding specials.
+        episode_count: Explicit total for a season numbered from `1`, if known.
+        offset: Zero-based offset among missing numbers.
+        limit: Maximum missing numbers per page.
+        user: Account whose library permissions apply.
+
+    Returns:
+        Indexed counts and missing numbers. Without a known total or any
+        numbered episodes the comparison range and missing count are unknown.
+
+    Raises:
+        NotFoundException: If the series is unavailable.
+        ForbiddenException: If its library is inaccessible.
+        BadRequestException: If the item is not a top-level TV series.
+    """
+    item = await MediaItemService.get_accessible(item_id, user)
+    if item.lib.lib_type != LibType.TV_SHOW or item.parent_id is not None:
+        raise BadRequestException
+    episodes = await (
+        MediaItemService.visible_children(item_id, item.lib_id)
+        .filter(season=season)
+        .values_list("episode", flat=True)
+    )
+    counts = Counter(n for n in episodes if n is not None and n > 0)
+    numbers = sorted(counts)
+    duplicates = [n for n in numbers if counts[n] > 1]
+    first = numbers[0] if numbers else None
+    last = numbers[-1] if numbers else None
+    start = 1 if episode_count is not None else first
+    end = episode_count if episode_count is not None else last
+    missing_count = next_offset = None
+    missing = []
+    outside = 0
+    if start is not None and end is not None:
+        indexed = bisect_right(numbers, end)
+        outside = len(numbers) - indexed
+        missing_count = end - start + 1 - indexed
+        missing = _missing_episodes(numbers, start, end, offset, limit)
+        if offset + limit < missing_count:
+            next_offset = offset + limit
+    return {
+        "item_id": item_id,
+        "library_id": item.lib_id,
+        "season": season,
+        "episode_count": episode_count,
+        "first_episode": first,
+        "last_episode": last,
+        "indexed_count": len(numbers),
+        "outside_count": outside,
+        "unnumbered_files": len(episodes) - sum(counts.values()),
+        "multiple_files_count": len(duplicates),
+        "multiple_files": duplicates[:EPISODE_SAMPLE],
+        "missing_count": missing_count,
+        "missing": missing,
+        "offset": offset,
+        "next_offset": next_offset,
+    }
 
 
 async def media_children(
@@ -820,6 +922,8 @@ async def media_item_details(
     offset: int,
     limit: int,
     user: UserInfo,
+    *,
+    season: int | None = None,
 ) -> dict:
     """Read an accessible item as a compact summary or one bounded detail page.
 
@@ -830,6 +934,7 @@ async def media_item_details(
         offset: Zero-based item or character offset within the selected value.
         limit: Maximum returned items or characters.
         user: Account whose library permissions apply.
+        season: Filter child pages by season, including `0` for specials.
 
     Returns:
         Item facts with metadata state, a bounded metadata preview and child sample,
@@ -841,7 +946,7 @@ async def media_item_details(
         ForbiddenException: If the item's library is not accessible.
     """
     if section == "children":
-        return await media_children(item_id, offset, limit, user)
+        return await media_children(item_id, offset, limit, user, season=season)
 
     details = await MediaItemService.get_details(item_id, user, include_children=False)
     base = {"item_id": item_id, "library_id": details["lib"]["id"], "section": section}
