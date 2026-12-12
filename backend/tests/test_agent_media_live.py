@@ -10,7 +10,7 @@ from pydantic import ValidationError
 
 from app.core.ai.tools import available_tools, execute_tool
 from app.models.ai import AIModelSelection
-from app.models.assistant import AssistantToolCall, ConversationCreate
+from app.models.assistant import AssistantToolCall, AssistantTurn, ConversationCreate
 from app.models.download import DownloadPlanAttempt, DownloadTask
 from app.models.media import MediaChangeReceipt, MediaEvent, MediaItem, MediaLib
 from app.models.user import HistoryQuery, UserHistory
@@ -396,6 +396,67 @@ def test_plan_transfers(tmp_path, monkeypatch):
             )
             assert loads(text[text.index("[") : text.rindex("]") + 1]) == expected
             assert before == await DownloadTask.all().values()
+
+    asyncio.run(run())
+
+
+def test_compacted_progress(tmp_path, monkeypatch):
+    async def run():
+        async with library_session(tmp_path, monkeypatch) as (app, user, lib, ask):
+            chat, model, _ = ask.args
+            app.config.ASSISTANT_MODEL_BUDGETS = {
+                model.model_id: {"input_tokens": 32000, "output_tokens": 4096}
+            }
+            show, episode = await series(lib)
+            newest = await MediaItem.get(parent=show, season=1, episode=9)
+            for item, percent in ((episode, 32), (newest, 71)):
+                await UserHistory.create(
+                    user_id=user.id,
+                    rel_type="video",
+                    rel_id=item.id,
+                    percentage=percent,
+                )
+            previous = []
+            for page in range(4):
+                content = "\n".join(
+                    f"Lantern 字幕候选 {page + 1}-{n:03d}（简体中文，待核对）"
+                    for n in range(80)
+                )
+                turn = await AssistantTurn.create(
+                    conversation_id=chat,
+                    model=model.model_dump(mode="json"),
+                    request_id=f"earlier-{page}",
+                    prompt=(
+                        f"我在看《Lantern》第一季第八集。列出第 {page + 1} 页字幕候选。"
+                    ),
+                    content=f"上次记录的进度是 9%。\n{content}",
+                    status="complete",
+                )
+                previous.append(turn.id)
+            before = await UserHistory.all().values()
+
+            tools, text = await ask(
+                DASHBOARD,
+                "after-summary",
+                "刚才看字幕的那一集，现在看到百分之几了？请重新查这集的观看记录，"
+                "不要播放。只返回进度的整数数值。",
+            )
+
+            saved = await Sessions.owned(chat, user)
+            assert saved.summary_through == previous[-1]
+            assert (
+                await AssistantTurn.filter(id__in=previous, status="complete").count()
+                == 4
+            )
+            assert any(
+                name == "get_watch_progress"
+                and (row := data.get("progress"))
+                and row["item_id"] == episode.id
+                and row["percentage"] == 32
+                for name, data in tools
+            )
+            assert text.strip() == "32"
+            assert before == await UserHistory.all().values()
 
     asyncio.run(run())
 

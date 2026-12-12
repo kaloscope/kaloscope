@@ -41,6 +41,7 @@ from app.services import workflow_authoring as authoring
 from app.services.assistant import SYSTEM_PROMPT, AssistantService
 from app.services.assistant_sessions import AssistantSessionService as Sessions
 from app.utils.json import dumps, loads
+from tests.agent_metrics import measure_reads
 from tests.helpers import memory_db
 from tests.test_services_assistant import (
     EventStream,
@@ -2325,6 +2326,134 @@ def test_long_conversation(monkeypatch, preset):
             assert await AssistantToolCall.all().count() == 6
             assert await AssistantTurn.all().count() == 6
             assert max(len(dumps(call)) for call in calls) < 32000
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("lengths", "character", "calls", "retained"),
+    [
+        ([1400] * 4, "剧", 1, 0),
+        ([1200] * 4, '"', 2, 0),
+        ([1400] * 3 + [12], "剧", 1, 1),
+        ([1800] * 8, "剧", 2, 0),
+        ([8] * 3, "剧", 0, 3),
+    ],
+)
+def test_summary_batches(monkeypatch, lengths, character, calls, retained):
+    monkeypatch.setattr(history, "budgets", lambda *_a, **_kw: (32000, 4096))
+    batches = []
+
+    async def summarize(**kwargs):
+        messages = kwargs["messages"]
+        assert history.context_size(messages, []) <= 32000 - 4096
+        source = loads(messages[-1]["content"])
+        batches.append(source["turn_ids"])
+        summary = {"goals": ["Keep watching."], "source_turn_ids": source["turn_ids"]}
+        return SimpleNamespace(
+            usage=None,
+            choices=[
+                SimpleNamespace(
+                    finish_reason="stop",
+                    message=SimpleNamespace(content=dumps(summary).decode()),
+                )
+            ],
+        )
+
+    async def run():
+        async with database() as (owner, _):
+            chat = await Sessions.create(
+                ConversationCreate.model_validate({"model": MODEL}), owner
+            )
+            ids = []
+            for i, length in enumerate(lengths):
+                previous = await Sessions.begin(
+                    chat["id"], request(str(i), prompt=f"Question {i}"), owner
+                )
+                await Sessions.finish(
+                    previous, content=character * length, status="complete"
+                )
+                ids.append(previous.id)
+            turn = await Sessions.begin(chat["id"], request("next"), owner)
+            client = completion_client(AsyncMock(side_effect=summarize))
+
+            async with measure_reads() as reads:
+                messages, _, compacted = await history.prepare_context(
+                    client, turn, owner, "s" * 20000, [], AIProviderPreset.DEEPSEEK
+                )
+
+            assert 0 < reads["selects"] <= 3
+
+            assert compacted is bool(calls)
+            assert len(batches) == calls
+            boundary = len(ids) - retained
+            assert [key for batch in batches for key in batch] == ids[:boundary]
+            assert history.context_size(messages, []) <= 32000 - 4096 - 4096
+            assert [
+                m["content"] for m in messages if m["content"].startswith("Question")
+            ] == [f"Question {i}" for i in range(boundary, len(ids))]
+            saved = await Sessions.owned(chat["id"], owner)
+            assert saved.summary_through == (ids[boundary - 1] if calls else 0)
+            assert await AssistantTurn.filter(
+                id__in=ids, status="complete"
+            ).count() == len(ids)
+
+    asyncio.run(run())
+
+
+def test_summary_fact_suffix(monkeypatch):
+    monkeypatch.setattr(history, "budgets", lambda *_a, **_kw: (32000, 4096))
+
+    async def run():
+        async with database() as (owner, _):
+            chat = await Sessions.create(
+                ConversationCreate.model_validate({"model": MODEL}), owner
+            )
+            previous = await Sessions.begin(chat["id"], request("first"), owner)
+            expected = []
+            for index in range(14):
+                call_id = f"task-{index}"
+                result = {
+                    "id": call_id,
+                    "name": "get_download_task",
+                    "ok": True,
+                    "data": {"id": index + 1, "name": "剧集" * 80},
+                }
+                await AssistantToolCall.create(
+                    turn_id=previous.id,
+                    call_id=call_id,
+                    name=result["name"],
+                    arguments="{}",
+                    result=result,
+                    status="complete",
+                )
+                expected.append(call_id)
+            await Sessions.finish(previous, content="Checked", status="complete")
+            turn = await Sessions.begin(chat["id"], request("next"), owner)
+            summary = {"goals": ["Review tasks."], "source_turn_ids": [previous.id]}
+            completion = SimpleNamespace(
+                usage=None,
+                choices=[
+                    SimpleNamespace(
+                        finish_reason="stop",
+                        message=SimpleNamespace(content=dumps(summary).decode()),
+                    )
+                ],
+            )
+            client = completion_client(AsyncMock(return_value=completion))
+
+            async with measure_reads() as reads:
+                messages, _, compacted = await history.prepare_context(
+                    client, turn, owner, "s" * 20000, [], AIProviderPreset.DEEPSEEK
+                )
+
+            assert compacted and reads["selects"] <= 4
+            assert history.context_size(messages, []) <= 32000 - 4096 - 4096
+            saved = await Sessions.owned(chat["id"], owner)
+            omitted = saved.summary["omitted_fact_records"]
+            assert 0 < omitted < len(expected)
+            assert [f["id"] for f in saved.summary["facts"]] == expected[omitted:]
+            assert await AssistantToolCall.all().count() == len(expected)
 
     asyncio.run(run())
 

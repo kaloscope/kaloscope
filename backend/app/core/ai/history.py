@@ -656,6 +656,67 @@ def shed_samples(messages: list[dict], budget: int) -> list[dict]:
     return result
 
 
+def _summary_batch(
+    records: list[AssistantTurn],
+    rendered: dict[int, list[dict]],
+    previous: dict,
+    instruction: str,
+    input_limit: int,
+    recent_budget: int,
+) -> tuple[list[AssistantTurn], str]:
+    """Fit an ordered history prefix into one summary request.
+
+    Args:
+        records: Authorized turns in chronological order.
+        rendered: Messages for each authorized turn.
+        previous: Existing checkpoint to continue.
+        instruction: System prompt for the summary request.
+        input_limit: Byte limit after reserving the summary output.
+        recent_budget: Bytes available to preserve up to four recent turns
+            verbatim. Use zero while newer history pages are still pending.
+
+    Returns:
+        The longest fitting prefix and its exact serialized prompt. Return
+        an empty batch when even the oldest turn exceeds the input limit.
+    """
+    upper = len(records)
+    for record in reversed(records[-4:]):
+        # account for the comma between messages in the assembled context
+        recent_budget -= len(dumps(rendered[record.id])) - 1
+        if recent_budget < 0 or upper == 1:
+            break
+        upper -= 1
+
+    # the serialized prompt is nested as a JSON string, so measure its
+    # escaped envelope rather than assuming a constant cost per character
+    batch = []
+    prompt = ""
+    lower = 1
+    while lower <= upper:
+        count = (lower + upper) // 2
+        prefix = records[:count]
+        candidate = dumps(
+            {
+                "previous_summary": previous,
+                "turn_ids": [record.id for record in prefix],
+                "messages": [m for record in prefix for m in rendered[record.id]],
+            }
+        ).decode()
+        size = context_size(
+            [
+                {"role": "system", "content": instruction},
+                {"role": "user", "content": candidate},
+            ],
+            [],
+        )
+        if size > input_limit:
+            upper = count - 1
+        else:
+            batch, prompt = prefix, candidate
+            lower = count + 1
+    return batch, prompt
+
+
 async def prepare_context(
     client: AsyncOpenAI,
     turn: AssistantTurn,
@@ -720,6 +781,7 @@ async def prepare_context(
 
     records = []
     rendered = {}
+    turns_with_calls = set()
     cursor = conversation.summary_through
     has_more = True
     await AssistantSessionService.record_resources(turn, conversation.summary_resources)
@@ -746,6 +808,7 @@ async def prepare_context(
         calls = await AssistantSessionService.calls_by_turn(
             readable, include_running=False
         )
+        turns_with_calls.update(calls)
         resources = set()
         for record in page:
             if record.id in readable:
@@ -871,51 +934,25 @@ async def prepare_context(
 
         messages = assemble()
         size = context_size(messages, schemas)
-        if not has_more and size <= fixed_size + history_budget * (
-            0.75 if not compacted else 0.5
+        # once the checkpoint fits, keep the remaining original messages
+        if not has_more and size <= (
+            hard if compacted else fixed_size + history_budget * 0.75
         ):
             break
         if not records:
             break
 
-        # reserve recent turns when they fit, but never retain an oversized prefix
-        # forever
-        count = max(1, len(records) - (0 if has_more else 4))
-        batch = []
-        source_messages = []
-        for record in records[:count]:
-            candidate = source_messages + rendered[record.id]
-            candidate_prompt = dumps(
-                {
-                    "previous_summary": conversation.summary,
-                    "turn_ids": [item.id for item in batch] + [record.id],
-                    "messages": candidate,
-                }
-            ).decode()
-            if (
-                context_size(
-                    [
-                        {"role": "system", "content": summary_instruction},
-                        {"role": "user", "content": candidate_prompt},
-                    ],
-                    [],
-                )
-                > input_budget - output_budget
-            ):
-                break
-            batch.append(record)
-            source_messages = candidate
-
+        # leave half the history space for the checkpoint and its source facts
+        batch, prompt = _summary_batch(
+            records,
+            rendered,
+            conversation.summary,
+            summary_instruction,
+            input_budget - output_budget,
+            0 if has_more else history_budget // 2,
+        )
         if not batch:
             break
-
-        prompt = dumps(
-            {
-                "previous_summary": conversation.summary,
-                "turn_ids": [record.id for record in batch],
-                "messages": source_messages,
-            }
-        ).decode()
 
         try:
             completion = await client.chat.completions.create(
@@ -967,27 +1004,37 @@ async def prepare_context(
                 | set(conversation.summary.get("source_turn_ids", []))
                 | {fact["turn_id"] for fact in conversation.summary.get("facts", [])}
             )
+            facts = list(conversation.summary.get("facts", []))
             history_sources = set()
-            for call in await AssistantToolCall.filter(
-                turn_id__in=[record.id for record in batch],
-                name="read_conversation_history",
-                status="complete",
-            ):
-                if not call.result or not call.result.get("ok"):
-                    continue
-                data = call.result.get("data", {})
-                if data.get("turn_id") is not None:
-                    history_sources.add(data["turn_id"])
-                else:
-                    history_sources.update(
-                        item["turn_id"] for item in data.get("items", [])
-                    )
-
-            known_sources.update(
-                await AssistantTurn.filter(
-                    id__in=history_sources, conversation_id=turn.conversation_id
-                ).values_list("id", flat=True)
+            calls = await AssistantSessionService.calls_by_turn(
+                {record.id for record in batch if record.id in turns_with_calls},
+                include_running=False,
             )
+            for record in batch:
+                for call in calls.get(record.id, ()):
+                    if not call.result:
+                        continue
+                    facts.append({"turn_id": record.id, **tool_facts(call.result)})
+                    if (
+                        call.name != "read_conversation_history"
+                        or call.status != "complete"
+                        or not call.result.get("ok")
+                    ):
+                        continue
+                    data = call.result.get("data", {})
+                    if data.get("turn_id") is not None:
+                        history_sources.add(data["turn_id"])
+                    else:
+                        history_sources.update(
+                            item["turn_id"] for item in data.get("items", [])
+                        )
+
+            if history_sources:
+                known_sources.update(
+                    await AssistantTurn.filter(
+                        id__in=history_sources, conversation_id=turn.conversation_id
+                    ).values_list("id", flat=True)
+                )
             if not set(summary.source_turn_ids).issubset(known_sources):
                 logger.warning(
                     "Assistant summary source mismatch: turn=%s sources=%s expected=%s",
@@ -1008,23 +1055,16 @@ async def prepare_context(
                 )
                 raise ValueError("Summary exceeds the available history budget")
 
-            facts = list(conversation.summary.get("facts", []))
-            calls = await AssistantToolCall.filter(
-                turn_id__in=[record.id for record in batch]
-            ).exclude(status="running")
-            for record in batch:
-                for call in calls:
-                    if call.turn_id == record.id and call.result:
-                        facts.append({"turn_id": record.id, **tool_facts(call.result)})
-
-            omitted = conversation.summary.get("omitted_fact_records", 0)
-            while facts and (
-                len(dumps(facts)) > 3000
-                or len(dumps(payload)) + len(dumps(facts)) + 100 > summary_capacity
-            ):
-                facts.pop(0)
-                omitted += 1
-            payload.update(facts=facts, omitted_fact_records=omitted)
+            # retain the newest contiguous suffix that fits both fact budgets
+            remaining = min(3000, summary_capacity - len(dumps(payload)) - 100) - 2
+            start = len(facts)
+            for fact in reversed(facts):
+                remaining -= len(dumps(fact)) + int(start < len(facts))
+                if remaining < 0:
+                    break
+                start -= 1
+            omitted = conversation.summary.get("omitted_fact_records", 0) + start
+            payload.update(facts=facts[start:], omitted_fact_records=omitted)
 
             resources = sorted(
                 set(conversation.summary_resources)
