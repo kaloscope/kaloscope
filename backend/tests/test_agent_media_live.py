@@ -335,7 +335,15 @@ async def plan_task(lib, **overrides):
     return plan, task
 
 
-def test_plan_transfers(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "question",
+    [
+        "哪些已完成下载的任务最后一次转存明确失败了？",
+        "列出已完成下载且最后一次转存明确失败的任务。",
+    ],
+    ids=["question", "statement"],
+)
+def test_plan_transfers(tmp_path, monkeypatch, question):
     async def run():
         async with library_session(tmp_path, monkeypatch) as (app, _, lib, ask):
             plan, first = await plan_task(lib, last_transfer_failed=True)
@@ -377,8 +385,7 @@ def test_plan_transfers(tmp_path, monkeypatch):
             tools, text = await ask(
                 DASHBOARD,
                 "failed-transfers",
-                f"订阅计划 #{plan.id} 的历次检查中，"
-                "哪些已完成下载的任务最后一次转存明确失败了？"
+                f"订阅计划 #{plan.id} 的历次检查中，{question}"
                 "只查记录，不要重试。请只返回按任务 ID 升序排列的 JSON 整数数组。",
             )
 

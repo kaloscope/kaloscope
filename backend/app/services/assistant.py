@@ -70,10 +70,9 @@ from app.services.subscription_destinations import bind_questions
 from app.services.subscription_intent import (
     asks_for_release,
     confirmed_subscription_plan,
-    deferred_subscription,
-    explicit_subscription,
     revised_subscription_plan,
     subscription_intent,
+    subscription_mode,
 )
 from app.utils.json import dumps, json_digest, loads
 
@@ -111,11 +110,10 @@ FINAL_ANSWER_PROMPT = (
 )
 # DeepSeek's native tool-call tokens begin with a full-width bar
 NATIVE_CALL_MARKER = "<\uff5c"
-DOWNLOAD_REQUEST = re.compile(
+ONE_TIME_DOWNLOAD = re.compile(
     r"^(?:请\s*)?(?:(?:帮我|给我|我要|我想要?)\s*)?"
-    r"(?:订阅|下载一次|单次下载|下载(?=[《「“]))\s*\S"
-    r"|^(?:please\s+)?(?:subscribe(?:\s+me)?\s+to"
-    r"|download(?!\s+(?:tasks?|plans?|status)\b))\s+\S",
+    r"(?:下载一次|单次下载|下载(?=[《「“]))\s*\S"
+    r"|^(?:please\s+)?download(?!\s+(?:tasks?|plans?|status)\b)\s+\S",
     re.IGNORECASE,
 )
 
@@ -216,6 +214,24 @@ def _invalid_call_key(name: str, arguments: str, result: dict) -> str | None:
     except (ValueError, TypeError):
         # invalid JSON and deeply nested arguments can still repeat verbatim
         return json_digest([name, arguments, result["error"], "raw"])
+
+
+def allow_local_subscription_tool(name: str) -> bool:
+    """Limit a local subscription check to stored information and plan validation.
+
+    Args:
+        name: Proposed assistant tool.
+
+    Returns:
+        Whether the tool can assist with a local preview without contacting
+        an indexer, running a workflow or making a business change.
+    """
+    return name.startswith(("get_", "list_", "read_")) or name in {
+        "ask_user",
+        "discover_actions",
+        "diagnose_download_ingestion",
+        "validate_download_plan",
+    }
 
 
 def allow_answer_tool(name: str, subscription: bool = False) -> bool:
@@ -657,14 +673,13 @@ class AssistantService:
             if revising and not answer_only
             else None
         )
+        mode = subscription_mode(turn.prompt)
+        pending_subscription = subscription_answer or revising or mode == "order"
+        local_preview = mode == "local"
         direct_download = (
-            subscription_answer
-            or revising
-            or explicit_subscription(turn.prompt)
-            or bool(DOWNLOAD_REQUEST.match(turn.prompt.lstrip()))
-        )
-        pending_subscription = (
-            subscription_answer or revising or explicit_subscription(turn.prompt)
+            pending_subscription
+            or mode is not None
+            or bool(ONE_TIME_DOWNLOAD.match(turn.prompt.lstrip()))
         )
         subscription_preview = False
         named_replacement = None
@@ -735,7 +750,23 @@ class AssistantService:
                 if finish_only
                 else []
             )
-            if pending_subscription and not confirmed and not finish_only:
+            if local_preview and not finish_only:
+                schemas = [
+                    entry
+                    for entry in schemas
+                    if allow_local_subscription_tool(entry["function"]["name"])
+                ]
+                ending = [
+                    {
+                        "role": "system",
+                        "content": (
+                            "Local subscription check only. Read settings with "
+                            "get_download_plan_options, then validate_download_plan. "
+                            "Do not search, run or create."
+                        ),
+                    }
+                ]
+            elif pending_subscription and not confirmed and not finish_only:
                 ending = [
                     {
                         "role": "system",
@@ -1130,7 +1161,15 @@ class AssistantService:
                         wrong_target = (
                             loads(call.function.arguments).get("plan_id") != target_id
                         )
-                if (
+                if local_preview and not allow_local_subscription_tool(
+                    call.function.name
+                ):
+                    result = tool_error(
+                        ErrorCode.BAD_REQUEST,
+                        "Local preview only. Use validate_download_plan without "
+                        "external search or execution.",
+                    )
+                elif (
                     call.function.name == "ask_user"
                     and call is not question_call
                     and subscription_choices
@@ -1255,6 +1294,17 @@ class AssistantService:
                     allow_answer_tool=allow_answer_tool,
                     schema_budget=schema_budget,
                 )
+
+                if (
+                    local_preview
+                    and call.function.name == "discover_actions"
+                    and result["ok"]
+                ):
+                    result["data"]["tools"] = [
+                        name
+                        for name in result["data"]["tools"]
+                        if allow_local_subscription_tool(name)
+                    ]
 
                 # a result committed together with its effect is authoritative
                 await AssistantToolCall.filter(
@@ -1518,11 +1568,7 @@ class AssistantService:
                     data = result.get("data") or {}
                     check = data.get("assistant_submission") or {}
                     follow_up = None
-                    if (
-                        data.get("valid")
-                        and not check
-                        and deferred_subscription(turn.prompt)
-                    ):
+                    if data.get("valid") and not check and mode in {"preview", "local"}:
                         finish_requested = True
                     elif (
                         not confirmed

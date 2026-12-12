@@ -35,9 +35,12 @@ from app.services.subscription_intent import (
     SubscriptionIntent,
     accepts_offer,
     asks_for_release,
+    deferred_subscription,
     explicit_subscription,
     requested_title,
     revised_subscription_plan,
+    subscription_intent,
+    subscription_mode,
 )
 from app.utils.json import dumps, loads
 from tests.test_assistant_persistence import MODEL, database, request
@@ -95,6 +98,132 @@ def test_release_preference(title):
 @pytest.mark.parametrize("arguments", ["{", "{}", '{"plan_ids":[1,2]}'])
 def test_unrelated_question(arguments):
     assert not asks_for_release(arguments)
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "订阅计划 #40 的历次检查中，列出转存失败的任务。",
+        "订阅计划列表里有哪些",
+        "订阅 #40 最近一次检查的状态",
+        "订阅任务 ID 为 7，帮我暂停",
+        "订阅编号：42 的详细设置",
+        "订阅 ID=42 的转存结果",
+        "订阅历史里最近失败的下载",
+        "订阅记录，只查记录",
+    ],
+)
+def test_existing_subscription(prompt):
+    async def run():
+        async with database() as (owner, _):
+            chat = await Sessions.create(
+                ConversationCreate.model_validate({"model": MODEL}), owner
+            )
+            turn = await Sessions.begin(
+                chat["id"], request("lookup", prompt=prompt), owner
+            )
+
+            assert not explicit_subscription(prompt)
+            assert not deferred_subscription(prompt)
+            assert await subscription_intent(turn) is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "帮我订阅 Lantern，先不调用索引器，只做本地验证。",
+        "帮我订阅 Lantern。仅做本地参数校验。",
+        "帮我订阅 Lantern，不要联网搜索。",
+        "帮我订阅 Lantern，仅做参数校验。",
+        "帮我订阅 Lantern，只在本地检查。",
+        "订阅 Lantern，先不要执行工作流。",
+        "订阅《Lantern》，只做本地检查，不要创建。",
+        "Subscribe to Lantern. Local-only validation, do not search.",
+        "Subscribe to Lantern. Only validate the settings locally.",
+    ],
+)
+def test_local_subscription(prompt):
+    assert not explicit_subscription(prompt)
+    assert deferred_subscription(prompt)
+    assert subscription_mode(prompt) == "local"
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    ["订阅《计划》", "订阅「不要联网搜索」", "订阅《订阅列表》", "订阅《计划 #40》"],
+)
+def test_quoted_order(prompt):
+    assert explicit_subscription(prompt)
+    assert subscription_mode(prompt) == "order"
+
+
+def test_local_validation(monkeypatch):
+    search = engine_fixture(monkeypatch, {"items": [{"id": "a", "title": "Lantern"}]})
+    catalogs = []
+
+    async def run():
+        async with database() as (owner, _):
+            graph, _, body = await fixture_plan(filters={})
+            steps = [
+                ("get_download_plan_options", {"workflow_id": graph.id}),
+                ("discover_actions", {"domain": "downloads"}),
+                ("search_indexer", {"workflow_id": graph.id, "keyword": "Lantern"}),
+                ("create_download_plan", {"confirmed": True}),
+                ("validate_download_plan", {"plan": body.plan.model_dump(mode="json")}),
+            ]
+
+            def handler(upstream):
+                request_body = loads(upstream.content)
+                if not steps:
+                    return response(
+                        [chunk({"role": "assistant", "content": "Done"}, "stop")]
+                    )
+                catalogs.append({t["function"]["name"] for t in request_body["tools"]})
+                name, args = steps.pop(0)
+                return response(
+                    [
+                        chunk(
+                            {
+                                "role": "assistant",
+                                "tool_calls": [call_delta(name, dumps(args).decode())],
+                            },
+                            "tool_calls",
+                        )
+                    ]
+                )
+
+            configure(monkeypatch, handler)
+            chat = await Sessions.create(
+                ConversationCreate.model_validate({"model": MODEL}), owner
+            )
+            prompt = "帮我订阅 Lantern，只做本地参数校验，不要搜索。"
+            events = [
+                event
+                async for event in AssistantService.persistent_stream(
+                    chat["id"], request("local", prompt=prompt), owner
+                )
+            ]
+
+            assert events[-1].event == "done"
+            results = [event.data for event in events if event.event == "tool_result"]
+            assert not steps
+            search.assert_not_awaited()
+            denied = {"search_indexer", "create_download_plan", "run_workflow"}
+            for offered in [*catalogs, results[1]["data"]["tools"]]:
+                assert "validate_download_plan" in offered
+                assert denied.isdisjoint(offered)
+            for result in results[2:4]:
+                assert result["error"]["code"] == "bad_request"
+                assert "validate_download_plan" in result["error"]["guidance"]
+            assert results[4]["ok"] and results[4]["data"]["valid"]
+            assert not results[4]["data"].get("assistant_submission")
+            assert not await DownloadPlan.all().exists()
+            assert not await download.DownloadTask.all().exists()
+            download.notify_download_changes.assert_not_called()
+
+    asyncio.run(run())
 
 
 def test_release_tags():

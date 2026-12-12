@@ -3,6 +3,7 @@
 import re
 import unicodedata
 from dataclasses import dataclass
+from typing import Literal
 from uuid import UUID
 
 from tortoise import timezone
@@ -29,7 +30,9 @@ from app.services.subscription_destinations import (
 
 _CREATE = re.compile(
     r"^(?:请\s*)?(?:(?:帮我|给我|我要|我想要?|麻烦你?)\s*)?"
-    r"(?:订阅|追更|追番|(?:新建|创建|添加|建立)(?:一[个条份])?(?:下载|订阅)计划)"
+    r"(?:订阅(?!\s*(?:计划|列表|任务|记录|状态|详情|历史|检查记录|"
+    r"(?:编号|id|[#＃])\s*[:：#＃=]?\s*\d))"
+    r"|追更|追番|(?:新建|创建|添加|建立)(?:一[个条份])?(?:下载|订阅)计划)"
     r"|^(?:please\s+)?(?:subscribe(?:\s+me)?\s+to|(?:create|add|set up)\s+"
     r"(?:a\s+)?(?:download plan|subscription)(?:\s+for)?\b)",
     re.I,
@@ -49,6 +52,18 @@ _HOLD = re.compile(
     r"do not(?: yet)? (?:create|subscribe)|don't (?:create|subscribe)|"
     r"before (?:creating|subscribing)|(?:after|until) (?:i|my|approval|confirmation)|"
     r"delete|rebuild|replace|cancel|stop)\b",
+    re.I,
+)
+_LOCAL_CHECK = re.compile(
+    r"(?:仅|只)(?:做|用|需|在|想做|需要|进行)?(?:一次)?"
+    r"(?:本地(?:参数|配置|设置)?(?:校验|验证|检查|预览)|(?:参数|配置|设置)(?:校验|验证))"
+    r"|(?:不要|不用|不必|禁止|别|先不|无需|不)(?:实际|主动)?"
+    r"(?:(?:联网|在线|外部)?(?:搜索|检索)|"
+    r"(?:调用|执行|运行|访问)(?:外部)?(?:索引器|工作流)|联网)"
+    r"|\b(?:local[- ]only|offline only|"
+    r"(?:validate|check)(?: (?:the )?settings)? locally|"
+    r"(?:do not|don't|never) (?:search|query the indexer)|"
+    r"no (?:external )?search(?:es)?|without searching)\b",
     re.I,
 )
 _ACCEPT = re.compile(
@@ -93,6 +108,39 @@ _UNRESTRICTED = re.compile(
 )
 
 
+def subscription_mode(prompt: str) -> Literal["order", "preview", "local"] | None:
+    """Classify an original subscription request before selecting or dispatching tools.
+
+    Args:
+        prompt: User text, never a model summary. Ignore constraints inside
+            a directly quoted title.
+
+    Returns:
+        `order` for a direct request, `preview` for a deferred plan and `local`
+        for checks without external search. Return `None` for other messages,
+        including references to existing subscriptions.
+    """
+    text = prompt.strip()
+    match = _CREATE.match(text)
+    if match:
+        clauses = re.sub(
+            r'^[\s]*[「《“"\']([^」》”"\']+)[」》”"\']',
+            "",
+            text[match.end() :],
+            count=1,
+        )
+    else:
+        quoted = _TITLE_FIRST.match(text)
+        if not quoted or not _AUTO_DOWNLOAD.search(quoted[2]):
+            return None
+        clauses = quoted[2]
+    if _LOCAL_CHECK.search(clauses):
+        return "local"
+    if _HOLD.search(clauses):
+        return "preview" if match else None
+    return "order"
+
+
 def explicit_subscription(prompt: str) -> bool:
     """Recognize a direct creation request that the user did not defer.
 
@@ -102,18 +150,7 @@ def explicit_subscription(prompt: str) -> bool:
     Returns:
         Whether its imperative can authorize subscription creation.
     """
-    text = prompt.strip()
-    match = _CREATE.match(text)
-    if not match:
-        quoted = _TITLE_FIRST.match(text)
-        return bool(
-            quoted and _AUTO_DOWNLOAD.search(quoted[2]) and not _HOLD.search(quoted[2])
-        )
-    # punctuation and words inside the requested title do not alter the order
-    rest = re.sub(
-        r'^[\s]*[「《“"\']([^」》”"\']+)[」》”"\']', "", text[match.end() :], count=1
-    )
-    return not _HOLD.search(rest)
+    return subscription_mode(prompt) == "order"
 
 
 def deferred_subscription(prompt: str) -> bool:
@@ -125,7 +162,7 @@ def deferred_subscription(prompt: str) -> bool:
     Returns:
         Whether to stop at the requested preview once it has validated.
     """
-    return bool(_CREATE.match(prompt.strip())) and not explicit_subscription(prompt)
+    return subscription_mode(prompt) in {"local", "preview"}
 
 
 def asks_for_release(arguments: str) -> bool:
