@@ -467,7 +467,8 @@ class AssistantService:
 
                 async with (
                     httpx.AsyncClient(
-                        transport=NetworkTransport(http2=True),
+                        # retry connection setup only, before sending the request
+                        transport=NetworkTransport(http2=True, retries=1),
                         follow_redirects=False,
                         event_hooks={
                             "request": [authorize_request],

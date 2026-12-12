@@ -7,9 +7,11 @@ from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock
 
+import httpcore
 import httpx
 import pytest
 
+from app.core import network
 from app.core.ai import history, tools
 from app.core.exceptions import ErrorCode, KaloscopeException
 from app.models.ai import AIProviderPreset
@@ -17,6 +19,7 @@ from app.models.assistant import AssistantTurn
 from app.models.user import UserInfo, UserRole
 from app.services import assistant as service
 from app.services.subscription_intent import SubscriptionIntent
+from tests.test_core_network import Rules
 
 TURN_IDS = count(1)
 
@@ -1488,6 +1491,63 @@ def test_concurrent_accounts(monkeypatch):
     for payload in requests:
         content = json.dumps(payload["messages"])
         assert ("conversation A" in content) != ("conversation B" in content)
+
+
+@pytest.mark.parametrize(
+    ("failure", "dials", "posts", "error"),
+    [
+        ("connect", 2, 1, None),
+        ("timeout", 2, 1, None),
+        ("offline", 2, 0, "ai_request_failed"),
+        ("interrupted", 1, 1, "ai_request_failed"),
+    ],
+)
+def test_provider_connection(monkeypatch, failure, dials, posts, error):
+    configure(monkeypatch, lambda _: pytest.fail("unexpected mock request"))
+    monkeypatch.setattr(network, "URLRule", Rules([]))
+    body = EventStream(
+        [chunk({"role": "assistant", "content": "ok"}), chunk(finish="stop")]
+    ).payload
+    header = (
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+        b"Connection: close\r\n\r\n"
+    )
+    stream = httpcore.AsyncMockStream([header + body + b"data: [DONE]\n\n"])
+    write = AsyncMock()
+    monkeypatch.setattr(stream, "write", write)
+    attempts = [httpcore.ConnectError(), stream]
+    if failure == "timeout":
+        attempts[0] = httpcore.ConnectTimeout()
+    elif failure == "offline":
+        attempts = [httpcore.ConnectError(), httpcore.ConnectError()]
+    elif failure == "interrupted":
+        attempts = [stream]
+        monkeypatch.setattr(
+            stream, "read", AsyncMock(side_effect=[header + body, httpcore.ReadError()])
+        )
+    dial = AsyncMock(side_effect=attempts)
+    backend = httpcore.AsyncMockBackend([])
+    monkeypatch.setattr(backend, "connect_tcp", dial)
+
+    def transport(**options):
+        client = network.NetworkTransport(**options)
+        client._pool._network_backend = backend
+        return client
+
+    monkeypatch.setattr(service, "NetworkTransport", transport)
+    events = asyncio.run(collect())
+
+    assert dial.await_count == dials
+    assert (
+        sum(call.args[0].startswith(b"POST ") for call in write.await_args_list)
+        == posts
+    )
+    if error:
+        assert events[-1].event == "error" and events[-1].data["code"] == error
+    else:
+        assert events[-1].event == "done"
+    if posts:
+        assert [e.data["text"] for e in events if e.event == "text_delta"] == ["ok"]
 
 
 def test_network_timeout(monkeypatch):
