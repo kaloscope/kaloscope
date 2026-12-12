@@ -232,8 +232,8 @@ class WorkflowList(ToolArguments):
             GraphState,
             plain_enum(
                 GraphState,
-                "draft: never published; modified: published with newer draft "
-                "changes; published: draft matches. Not execution status.",
+                "draft=unpublished, modified=newer draft, published=matches draft. "
+                "Not execution status.",
             ),
         ]
         | None
@@ -387,15 +387,15 @@ class WorkflowCreate(ToolArguments):
     category: CategoryValue | SkipJsonSchema[None] = Field(
         default=None,
         description=(
-            "Workflow purpose, distinct from node groups. indexer=media search, "
-            "ingest=library import, schedule=general or scheduled tasks."
+            "Workflow, not node group. indexer=search, ingest=import, "
+            "schedule=general or timed tasks."
         ),
     )
     description: str | SkipJsonSchema[None] = Field(
         default=None,
         min_length=1,
         max_length=512,
-        description="Purpose; saved as the description.",
+        description="Workflow purpose.",
     )
     template_id: ResourceID | SkipJsonSchema[None] = None
 
@@ -482,6 +482,9 @@ class DownloadList(ToolArguments):
     state: Annotated[DownloadState, plain_enum(DownloadState)] | None = None
     name: str | None = Field(default=None, max_length=255)
     downloader_id: ResourceID | None = None
+    plan_id: ResourceID | None = None
+    attempt_id: ResourceID | None = None
+    transfer_failed: bool | None = Field(default=None, strict=True)
     ordering: DownloadOrdering = ""
     page_num: int = Field(default=1, ge=1, strict=True)
     page_size: int = Field(default=10, ge=1, le=25, strict=True)
@@ -788,8 +791,8 @@ TOOLS = (
     ),
     AssistantTool(
         "validate_download_plan",
-        "Check plan/sample without execution. For subscriptions, ask about "
-        "release and destination together via this tool.",
+        "For new subscriptions and previews use search_indexer first unless "
+        "local-only. Validate locally. Collect releases and destinations together.",
         DownloadPlanCheck,
     ),
     AssistantTool(
@@ -812,7 +815,7 @@ TOOLS = (
     ),
     AssistantTool(
         "get_download_plan",
-        "Plan and first check, not live task status.",
+        "Plan settings and first check.",
         PlanID,
     ),
     AssistantTool(
@@ -823,10 +826,8 @@ TOOLS = (
     ),
     AssistantTool(
         "list_download_plans",
-        "Page accessible plans; all indexers unless workflow_id; keyword=substring. "
-        "plan_id != workflow_id. schedule=settings, not execution; total_count/"
-        "last_exec/first_execution=recorded attempts. Full plan/changes: "
-        "get_download_plan.",
+        "Plans. keyword=substring. plan_id != workflow_id. schedule=settings. "
+        "total_count/last_exec/first_execution=attempts.",
         PlanList,
     ),
     AssistantTool(
@@ -836,8 +837,7 @@ TOOLS = (
     ),
     AssistantTool(
         "get_workflow",
-        "Read saved workflow facts/base. Originals: read_workflow_snapshot. "
-        "Unsaved edits use page snapshots.",
+        "Saved facts/base. Originals: read_workflow_snapshot. Unsaved: page snapshot.",
         WorkflowID,
     ),
     AssistantTool(
@@ -868,8 +868,8 @@ TOOLS = (
     ),
     AssistantTool(
         "get_workflow_logs",
-        "Read execution counts/errors/samples; page originals with read_workflow_log. "
-        "Logged failures concern the workflow, not this tool.",
+        "Workflow counts/errors/samples. Page originals via read_workflow_log. "
+        "Log errors concern the workflow.",
         WorkflowLogQuery,
     ),
     AssistantTool(
@@ -925,9 +925,8 @@ TOOLS = (
     ),
     AssistantTool(
         "get_watch_progress",
-        "Watch progress. Start with keyword across libraries and requested "
-        "season/episode. First match is latest. offset skips matches. "
-        "Never infer prior completions.",
+        "Watch progress across libraries. Use keyword + requested season/episode. "
+        "Newest first. offset skips matches. Never infer completions.",
         WatchProgressQuery,
     ),
     AssistantTool(
@@ -938,14 +937,13 @@ TOOLS = (
     ),
     AssistantTool(
         "list_download_tasks",
-        "Shared tasks. active excludes completed. UI 50-row page N=2N-1/2N here. "
-        "submit_unknown=unconfirmed. Errors: get_download_task.",
+        "plan_id=all checks. transfer_failed=last recorded outcome, excludes unknowns. "
+        "active excludes completed. UI N=2N-1/2N. submit_unknown=unconfirmed.",
         DownloadList,
     ),
     AssistantTool(
         "get_download_task",
-        "Saved status, bytes, bytes/s, 0-100%, time, paged error. "
-        "Verify transfers via diagnose_download_ingestion.",
+        "Saved status, bytes, bytes/s, 0-100%, time, paged error.",
         DownloadDetails,
     ),
     AssistantTool(
@@ -1674,9 +1672,14 @@ async def execute_tool(
                     )
                 case DownloadList():
                     result = await download_tasks(
-                        DownloadQuery(**args.model_dump(exclude={"scope"})),
+                        DownloadQuery(
+                            **args.model_dump(include=set(DownloadQuery.model_fields))
+                        ),
                         args.scope,
                         user,
+                        plan_id=args.plan_id,
+                        attempt_id=args.attempt_id,
+                        transfer_failed=args.transfer_failed,
                     )
                 case DownloadDetails():
                     result = await download_task_details(**args.model_dump(), user=user)

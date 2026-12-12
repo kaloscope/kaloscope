@@ -330,6 +330,43 @@ def test_plan_recovery(focus):
     assert not state.workspace and not state.batch
 
 
+def test_plan_linked_tasks():
+    profile = catalog.CatalogProfile(
+        plan_only=True, plan_authoring=True, plan_change=True
+    )
+    schemas = tools.tool_schemas(ADMIN, profile=profile)
+    offered = {schema["function"]["name"] for schema in schemas}
+
+    assert {
+        "get_download_plan",
+        "list_download_tasks",
+        "get_download_task",
+        "diagnose_download_ingestion",
+    } <= offered
+    assert "review_download_task_action" not in offered
+    assert "apply_download_task_action" not in offered
+
+    state = catalog.AssistantCatalog(
+        plan_only=True, plan_authoring=True, plan_change=True
+    )
+    unlocked = state.on_tool_result(
+        "list_download_tasks",
+        {"ok": True, "data": {"items": [{"id": 1}]}},
+        build=lambda profile: tools.tool_schemas(ADMIN, profile=profile),
+        schemas=schemas,
+        answer_only=False,
+        subscription_answer=False,
+        allow_answer_tool=lambda _name, _sub: True,
+    )
+    following = {entry["function"]["name"] for entry in unlocked}
+    assert {
+        "get_download_plan",
+        "get_download_task",
+        "review_download_task_action",
+    } <= following
+    assert not following & {"create_download_plan", "create_download_task"}
+
+
 def test_catalog_profile_immutable():
     allowed = {"review_media_batch"}
     profile = catalog.CatalogProfile(media_change=allowed)
@@ -457,6 +494,12 @@ def fixed_size(**flags) -> int:
         {"plan_authoring": True},
         {"plan_authoring": True, "plan_only": True},
         {"plan_authoring": True, "plan_only": True, "plan_change": True},
+        {
+            "plan_authoring": True,
+            "plan_only": True,
+            "plan_change": True,
+            "task_action": True,
+        },
         {"authoring": True},
         {"authoring": True, "trial": True},
     ],

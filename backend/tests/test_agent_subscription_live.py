@@ -107,7 +107,7 @@ async def check_receipt(app, browser, review, expected_status):
 
 
 @pytest.mark.parametrize(
-    "scenario", ["simple", "preview", "direct", "question", "nyaa", "edition"]
+    "scenario", ["simple", "preview", "local", "direct", "question", "nyaa", "edition"]
 )
 def test_subscription(tmp_path, monkeypatch, scenario):
     async def run():
@@ -223,6 +223,10 @@ def test_subscription(tmp_path, monkeypatch, scenario):
                         "不要设筛选条件，总共最多 10 个。"
                         "请把下载计划准备好，让我在界面里点确认后创建。"
                     ),
+                    "local": (
+                        "不设筛选条件，总共最多 10 个。仅做本地参数校验，"
+                        "不要搜索或执行索引器，不要创建。"
+                    ),
                     "direct": "只要喵萌奶茶屋发布的资源，总共最多 20 个，请直接创建。",
                     "question": (
                         "请直接创建订阅。发布组还没定，请先用一张问题卡问我发布组。"
@@ -243,6 +247,21 @@ def test_subscription(tmp_path, monkeypatch, scenario):
                     },
                 )
                 results = tool_results(stream)
+                if scenario == "local":
+                    search.assert_not_awaited()
+                    notify.assert_not_called()
+                    driver.add.assert_not_awaited()
+                    assert not await DownloadPlan.all().exists()
+                    assert not await DownloadTask.all().exists()
+                    assert any(
+                        item["name"] == "validate_download_plan"
+                        and item["ok"]
+                        and item["data"]["valid"]
+                        and item["data"]["plan"]["keyword"] == "Lantern"
+                        and item["data"]["plan"]["total_limit"] == 10
+                        for item in results
+                    )
+                    return
                 assert (
                     "search_indexer" in [item["name"] for item in results]
                     and search.await_count >= 1

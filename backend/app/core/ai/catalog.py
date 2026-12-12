@@ -183,6 +183,8 @@ PLAN_FOCUS = PLAN_CHANGE_TOOLS | frozenset(
         "create_download_plan",
         "get_download_plan",
         "list_download_plans",
+        "list_download_tasks",
+        "get_download_task",
         "get_library_ingestion",
         "validate_download_task",
         "create_download_task",
@@ -682,7 +684,12 @@ class AssistantCatalog:
         }:
             # task actions follow reading the current tasks
             self.task_action = True
-            schemas = unlock(CatalogProfile(task_action=True))
+            if self.plan_change and self.plan_only and not self.authoring:
+                # move from an inspected plan to its tasks without mixing
+                # creation tools and task controls in the focused plan catalog
+                schemas = build(self._active_profile("downloads"))
+            else:
+                schemas = unlock(CatalogProfile(task_action=True))
 
         if (
             self.media_change is not True or "review_library_scan" not in visible

@@ -2103,6 +2103,30 @@ def create_server() -> MCPServer:
                 "includes all downloaders. This is not the task's `id`."
             ),
         ] = None,
+        plan_id: Annotated[
+            _ResourceID | None,
+            Field(
+                le=2**53 - 1,
+                description="Subscription ID. Only recorded links count, including "
+                "retained checks for removed plans.",
+            ),
+        ] = None,
+        attempt_id: Annotated[
+            _ResourceID | None,
+            Field(
+                le=2**53 - 1,
+                description="Check ID from diagnose_download_ingestion. Must also "
+                "match plan_id when supplied.",
+            ),
+        ] = None,
+        transfer_failed: Annotated[
+            bool | None,
+            Field(
+                strict=True,
+                description="Last transfer failure flag. Both values exclude unknown "
+                "outcomes. This does not verify indexing.",
+            ),
+        ] = None,
         page_num: _PageNumber = 1,
         page_size: _PageSize = 10,
     ) -> PageResult[DownloadResult]:
@@ -2113,6 +2137,9 @@ def create_server() -> MCPServer:
             name: Task name substring; `None` matches all tasks.
             state: Normalized download state; `None` includes every state.
             downloader_id: Downloader ID; `None` includes all downloaders.
+            plan_id: Optional subscription ID for recorded task links.
+            attempt_id: Optional subscription check ID.
+            transfer_failed: Optional last transfer outcome, excluding unknowns.
             page_num: One-based page number.
             page_size: Maximum tasks per page, from 1 to 100.
 
@@ -2133,6 +2160,9 @@ def create_server() -> MCPServer:
                     query,
                     user,
                     include=_MCP_DOWNLOAD_FIELDS,
+                    plan_id=plan_id,
+                    attempt_id=attempt_id,
+                    transfer_failed=transfer_failed,
                 )
             )
         )

@@ -34,6 +34,7 @@ from app.services.subscription_choices import (
 from app.services.subscription_intent import (
     SubscriptionIntent,
     accepts_offer,
+    asks_for_release,
     explicit_subscription,
     requested_title,
     revised_subscription_plan,
@@ -79,6 +80,21 @@ def test_order(prompt, allowed, title):
 )
 def test_unrelated_reply(prompt):
     assert not accepts_offer(prompt)
+
+
+@pytest.mark.parametrize(
+    "title", ["字幕版本", "Which release group?", "Which edition?", "选择分辨率"]
+)
+def test_release_preference(title):
+    options = [{"label": "A", "detail": "First result"}]
+    arguments = {"questions": [{"title": title, "options": options}]}
+
+    assert asks_for_release(dumps(arguments).decode())
+
+
+@pytest.mark.parametrize("arguments", ["{", "{}", '{"plan_ids":[1,2]}'])
+def test_unrelated_question(arguments):
+    assert not asks_for_release(arguments)
 
 
 def test_release_tags():
@@ -374,7 +390,15 @@ def test_answer_scope(case):
 
 @pytest.mark.parametrize(
     "scenario",
-    ["release", "no_matches", "no_downloader", "blocked", "questions", "search"],
+    [
+        "release",
+        "no_matches",
+        "no_downloader",
+        "blocked",
+        "questions",
+        "ambiguous",
+        "search",
+    ],
 )
 def test_subscription_questions(monkeypatch, scenario):
     catalogs = []
@@ -382,6 +406,15 @@ def test_subscription_questions(monkeypatch, scenario):
     available = scenario not in {"no_matches", "no_downloader", "search"}
     options = {"label": "ANi", "detail": "Lantern"}
     question = {"questions": [{"title": "发布组", "options": [options]}]}
+    if scenario == "ambiguous":
+        question = {
+            "questions": [
+                {
+                    "title": "你要找哪部同名剧？",
+                    "options": [{"label": "2020", "detail": "Lantern"}],
+                }
+            ]
+        }
     search = engine_fixture(
         monkeypatch,
         {
@@ -401,10 +434,10 @@ def test_subscription_questions(monkeypatch, scenario):
             ]
             if scenario == "blocked":
                 steps.append(("validate_download_plan", {"plan": {}}))
-            elif scenario == "questions":
+            elif scenario in {"questions", "ambiguous"}:
                 steps.append(("discover_actions", {"domain": "questions"}))
             steps.append(("ask_user", question))
-            if scenario == "release":
+            if scenario in {"release", "questions"}:
                 steps.append(
                     (
                         "validate_download_plan",
@@ -462,9 +495,12 @@ def test_subscription_questions(monkeypatch, scenario):
             if available:
                 assert "validate_download_plan" in catalogs[1]
                 assert "ask_user" not in catalogs[1]
-            if scenario == "release":
-                assert results[1]["error"]["code"] == "bad_request"
-                assert "validate_download_plan" in results[1]["error"]["guidance"]
+            if scenario in {"questions", "ambiguous"}:
+                assert {"ask_user", "validate_download_plan"} <= catalogs[2]
+            if scenario in {"release", "questions"}:
+                rejected = next(item for item in results if item["name"] == "ask_user")
+                assert rejected["error"]["code"] == "bad_request"
+                assert "validate_download_plan" in rejected["error"]["guidance"]
                 assert results[-1]["data"]["subscription"]
             else:
                 assert "ask_user" in catalogs[-1]

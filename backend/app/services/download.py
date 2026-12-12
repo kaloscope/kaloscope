@@ -24,7 +24,7 @@ from sanic import Sanic
 from sanic.log import logger
 from tortoise import timezone
 from tortoise.exceptions import DoesNotExist, IntegrityError
-from tortoise.expressions import F, Q, RawSQL
+from tortoise.expressions import F, Q, RawSQL, Subquery
 from tortoise.functions import Count, Sum
 from tortoise.queryset import QuerySet
 from tortoise.transactions import atomic, in_transaction
@@ -660,9 +660,42 @@ class DownloadDirService(BaseService[DownloadDir], model=DownloadDir):
 class DownloadTaskService(BaseService[DownloadTask], model=DownloadTask):
     """Manage normalized tasks across all downloader drivers."""
 
+    @staticmethod
+    def read_columns(include: tuple[str, ...]) -> tuple[str, ...]:
+        """Select stored fields needed to serialize a task and its available actions.
+
+        Args:
+            include: Fields requested by the caller, possibly including computed
+                values such as `ratio` or `estimate`.
+
+        Returns:
+            Columns for a partial read, or an empty tuple to fetch the full task.
+        """
+        if not include:
+            return ()
+        columns = {
+            "id",
+            "downloader_id",
+            "state",
+            "unique_id",
+            "info_hash",
+            "info_hash_v2",
+        }
+        columns.update(DownloadTask._meta.db_fields.intersection(include))
+        if "ratio" in include or "estimate" in include:
+            columns.update(("percentage", "completed_size", "total_size", "dl_speed"))
+        return tuple(sorted(columns))
+
     @classmethod
     async def list_tasks(
-        cls, query: DownloadQuery, user: UserInfo, *, include: tuple[str, ...] = ()
+        cls,
+        query: DownloadQuery,
+        user: UserInfo,
+        *,
+        include: tuple[str, ...] = (),
+        plan_id: int | None = None,
+        attempt_id: int | None = None,
+        transfer_failed: bool | None = None,
     ) -> dict[str, Any]:
         """List persisted download states without polling or controlling a driver.
 
@@ -670,6 +703,11 @@ class DownloadTaskService(BaseService[DownloadTask], model=DownloadTask):
             query: Pagination, name, state, and downloader filters.
             user: Account requesting the shared task list.
             include: Serialized fields to include; an empty tuple keeps all fields.
+            plan_id: Match tasks linked to retained checks of this subscription,
+                including checks left after its removal.
+            attempt_id: Match this recorded check within the selected plan or all plans.
+            transfer_failed: Match an explicit last transfer outcome. Omit to
+                include tasks with no recorded outcome.
 
         Returns:
             Matching tasks visible to the administrator.
@@ -687,7 +725,21 @@ class DownloadTaskService(BaseService[DownloadTask], model=DownloadTask):
             queries.append(Q(state__in=query.states))
         if query.downloader_id:
             queries.append(Q(downloader_id=query.downloader_id))
-        page = await DownloadTask.page(*queries, **query.page_params)
+        if plan_id is not None or attempt_id is not None:
+            # require a recorded link, even if a manual task has the same title
+            attempts = DownloadPlanAttempt.all()
+            if plan_id is not None:
+                attempts = attempts.filter(plan_id=plan_id)
+            if attempt_id is not None:
+                attempts = attempts.filter(id=attempt_id)
+            queries.append(
+                Q(plan_attempt_id__in=Subquery(attempts.order_by("id").values("id")))
+            )
+        if transfer_failed is not None:
+            queries.append(Q(last_transfer_failed=transfer_failed))
+        page = await DownloadTask.page(
+            *queries, columns=cls.read_columns(include), **query.page_params
+        )
         return await cls.dump_page(page, include=include)
 
     @classmethod
@@ -741,7 +793,7 @@ class DownloadTaskService(BaseService[DownloadTask], model=DownloadTask):
             job.download_id: job
             for job in await OfflineDownloadJob.filter(
                 download_id__in={task.id for task in tasks}
-            )
+            ).only("download_id", "last_error_kind")
         }
         drivers = {
             downloader_id: load_driver(decrypt_config(downloader.config))

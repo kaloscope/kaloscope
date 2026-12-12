@@ -68,6 +68,7 @@ from app.services.download import DownloadPlanService
 from app.services.subscription_choices import confirmation_outcome, first_check_pending
 from app.services.subscription_destinations import bind_questions
 from app.services.subscription_intent import (
+    asks_for_release,
     confirmed_subscription_plan,
     deferred_subscription,
     explicit_subscription,
@@ -136,7 +137,9 @@ json_indexer; indexer_auth only for login. Read recipe with include_nodes=true o
 Reasoning may not persist; canvas/results do: put all nodes and edges on canvas
 early, fill fields next; incomplete graphs are fine. Use each new
 proposal_snapshot_id. Validate the complete graph last; don't reread definitions.
-Read plan first. Edit/delete: review_download_plan_change.
+Plan tasks across checks: list_download_tasks(plan_id), transfer_failed for 转存.
+Trust filters. 入库: diagnose_download_ingestion(task_id from selected_ids).
+Read plan before edit/delete: review_download_plan_change.
 Rebuild/重建: review_plan_replacement.
 
 Use tool/context IDs/versions. Nodes: type="node", data.$schema=node_type, fields in
@@ -772,14 +775,15 @@ class AssistantService:
                             "sources", None
                         )
             request_schemas = [] if finish_only else schemas
-            validate_first = (
+            subscription_choices = (
                 pending_subscription
                 and not confirmed
                 and subscription_preview
-                and any(
-                    entry["function"]["name"] == "validate_download_plan"
-                    for entry in request_schemas
-                )
+                and not finish_only
+            )
+            validate_first = subscription_choices and any(
+                entry["function"]["name"] == "validate_download_plan"
+                for entry in request_schemas
             )
             if validate_first:
                 # only validation can bind release choices to the reviewed plan
@@ -792,6 +796,19 @@ class AssistantService:
                     " Use validate_download_plan to ask for release and destination "
                     "choices, even if the user asks to choose first. For a separate "
                     "blocker, use discover_actions(questions)."
+                )
+            elif subscription_choices and any(
+                entry["function"]["name"] == "ask_user" for entry in request_schemas
+            ):
+                # a switch to questions still needs the server-bound choice path
+                request_schemas = request_schemas + [
+                    entry
+                    for entry in tool_schemas(user, plan_only=True)
+                    if entry["function"]["name"] == "validate_download_plan"
+                ]
+                ending[-1]["content"] += (
+                    " Use validate_download_plan for release groups, editions and "
+                    "destinations. Only ask_user for unrelated blockers."
                 )
 
             if context_size([*messages, *ending], request_schemas) > min(
@@ -1114,9 +1131,10 @@ class AssistantService:
                             loads(call.function.arguments).get("plan_id") != target_id
                         )
                 if (
-                    validate_first
-                    and call.function.name == "ask_user"
+                    call.function.name == "ask_user"
                     and call is not question_call
+                    and subscription_choices
+                    and (validate_first or asks_for_release(call.function.arguments))
                 ):
                     result = tool_error(
                         ErrorCode.BAD_REQUEST,

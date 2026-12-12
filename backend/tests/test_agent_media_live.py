@@ -335,6 +335,71 @@ async def plan_task(lib, **overrides):
     return plan, task
 
 
+def test_plan_transfers(tmp_path, monkeypatch):
+    async def run():
+        async with library_session(tmp_path, monkeypatch) as (app, _, lib, ask):
+            plan, first = await plan_task(lib, last_transfer_failed=True)
+            later = await DownloadPlanAttempt.create(
+                plan_id=plan.id,
+                workflow_id=plan.graph_id,
+                status="completed",
+                submitted=3,
+                results_seen=3,
+            )
+            other = await DownloadPlanAttempt.create(
+                plan_id=plan.id + 1,
+                workflow_id=plan.graph_id,
+                status="completed",
+                submitted=1,
+            )
+            expected = [first.id]
+            for check, failed in (
+                (None, True),
+                (later.id, False),
+                (later.id, True),
+                (later.id, None),
+                (other.id, True),
+            ):
+                task = await DownloadTask.create(
+                    downloader_id=first.downloader_id,
+                    dir=first.dir,
+                    name=first.name,
+                    state="completed",
+                    transfer_lib_id=lib.id,
+                    transfer_method="copy",
+                    last_transfer_failed=failed,
+                    plan_attempt_id=check,
+                )
+                if check == later.id and failed:
+                    expected.append(task.id)
+            before = await DownloadTask.all().values()
+
+            tools, text = await ask(
+                DASHBOARD,
+                "failed-transfers",
+                f"订阅计划 #{plan.id} 的历次检查中，"
+                "哪些已完成下载的任务最后一次转存明确失败了？"
+                "只查记录，不要重试。请只返回按任务 ID 升序排列的 JSON 整数数组。",
+            )
+
+            filters = {"plan_id": plan.id, "transfer_failed": True}
+            assert any(
+                name == "list_download_tasks"
+                and data["filters"].items() >= filters.items()
+                and sorted(row["id"] for row in data["items"]) == expected
+                for name, data in tools
+            )
+            external = await call(app, "list_download_tasks", filters)
+            assert (
+                sorted(row["id"] for row in external["structuredContent"]["items"])
+                == expected
+            )
+            assert loads(text[text.index("[") : text.rindex("]") + 1]) == expected
+            assert before == await DownloadTask.all().values()
+
+    asyncio.run(run())
+
+
 def test_follow_up(tmp_path, monkeypatch):
     async def run():
         async with library_session(tmp_path, monkeypatch) as (_, _, lib, ask):

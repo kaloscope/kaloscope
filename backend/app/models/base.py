@@ -150,6 +150,7 @@ class TortoiseModel(Model):
         ordering: str | None = None,
         annotations: dict[str, Any] | None = None,
         prefetch: tuple[str | Prefetch, ...] = (),
+        columns: tuple[str, ...] = (),
         **kwargs: Any,
     ) -> Page[Self]:
         """Generate a paginated list with the filter applied.
@@ -161,6 +162,8 @@ class TortoiseModel(Model):
             annotations: Annotations to apply to the database query. `None` adds no
                 computed query fields.
             prefetch: Relations to load in batches for the returned page.
+            columns: Model fields for partial, read-only rows. An empty tuple
+                fetches complete rows.
             *args: Positional database filters.
             **kwargs: Field lookup filters.
 
@@ -174,6 +177,8 @@ class TortoiseModel(Model):
             queryset = queryset.order_by(ordering)
         if prefetch:
             queryset = queryset.prefetch_related(*prefetch)
+        if columns:
+            queryset = queryset.only(*columns)
         # return all if page_num is 0
         if page_num == 0:
             items = await queryset

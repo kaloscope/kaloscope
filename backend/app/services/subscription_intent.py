@@ -10,6 +10,7 @@ from tortoise.expressions import F, Q
 
 from app.core.flow.nodes.base import start_config
 from app.models.assistant import AssistantToolCall, AssistantTurn
+from app.models.assistant_questions import AskUser
 from app.models.download import DownloadPlan
 from app.models.user import UserInfo, UserRole
 from app.services.flow import FlowGraphService
@@ -125,6 +126,27 @@ def deferred_subscription(prompt: str) -> bool:
         Whether to stop at the requested preview once it has validated.
     """
     return bool(_CREATE.match(prompt.strip())) and not explicit_subscription(prompt)
+
+
+def asks_for_release(arguments: str) -> bool:
+    """Recognize a model-authored question about subscription release preferences.
+
+    Args:
+        arguments: Raw `ask_user` arguments proposed after a successful search.
+
+    Returns:
+        Whether any question concerns a release group or edition. Leave invalid
+        arguments and unrelated blockers to the ordinary question handler.
+    """
+    try:
+        group = AskUser.model_validate_json(arguments)
+    except ValueError:
+        return False
+    return any(
+        _TERM_TITLE.search(question.title)
+        or re.search(r"字幕版本|资源版本|发布版本|\bedition\b", question.title, re.I)
+        for question in group.questions
+    )
 
 
 def accepts_offer(prompt: str, *, preferences: bool = False) -> bool:

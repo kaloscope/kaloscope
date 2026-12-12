@@ -1003,7 +1003,13 @@ async def media_item_details(
 
 
 async def download_tasks(
-    query: DownloadQuery, scope: Literal["all", "active", "completed"], user: UserInfo
+    query: DownloadQuery,
+    scope: Literal["all", "active", "completed"],
+    user: UserInfo,
+    *,
+    plan_id: int | None = None,
+    attempt_id: int | None = None,
+    transfer_failed: bool | None = None,
 ) -> dict:
     """Page stored download tasks like the active and completed download pages.
 
@@ -1015,6 +1021,9 @@ async def download_tasks(
         scope: `active` excludes completed tasks, `completed` keeps only completed
             tasks, and `all` applies no state scope.
         user: Current account whose permitted task actions are listed.
+        plan_id: Optional subscription ID restricted to linked tasks.
+        attempt_id: Optional recorded check ID, intersected with the subscription.
+        transfer_failed: Optional explicit last transfer outcome.
 
     Returns:
         The exact matching total, this page's count and continuation, downloader
@@ -1033,7 +1042,12 @@ async def download_tasks(
 
     # the service adds `error_kind` from offline jobs after serializing stored fields
     page = await DownloadTaskService.list_tasks(
-        query, user, include=DOWNLOAD_STORED_FIELDS
+        query,
+        user,
+        include=DOWNLOAD_STORED_FIELDS,
+        plan_id=plan_id,
+        attempt_id=attempt_id,
+        transfer_failed=transfer_failed,
     )
     items = []
     for task in page["items"]:
@@ -1052,11 +1066,17 @@ async def download_tasks(
     ).values("id", "name")
     more = query.page_num * query.page_size < page["total"]
 
+    filters = query.model_dump(include={"name", "state", "downloader_id", "ordering"})
+    for key, value in (
+        ("plan_id", plan_id),
+        ("attempt_id", attempt_id),
+        ("transfer_failed", transfer_failed),
+    ):
+        if value is not None:
+            filters[key] = value
     return {
         "scope": scope,
-        "filters": query.model_dump(
-            include={"name", "state", "downloader_id", "ordering"}
-        ),
+        "filters": filters,
         "total": page["total"],
         "page_num": query.page_num,
         "page_size": query.page_size,
@@ -1159,7 +1179,11 @@ async def download_task_details(
         NotFoundException: If the task no longer exists.
     """
     ADMIN_PREVIEW.require(user)
-    task = await DownloadTask.get_or_none(id=task_id)
+    task = (
+        await DownloadTask.filter(id=task_id)
+        .only(*DownloadTaskService.read_columns(DOWNLOAD_STORED_FIELDS))
+        .first()
+    )
     if task is None:
         raise NotFoundException
 

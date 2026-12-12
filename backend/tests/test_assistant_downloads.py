@@ -5,21 +5,26 @@ import json
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import cast
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
 
 from app.core.ai import tools
 from app.core.config import KaloscopeConfig
+from app.core.exceptions import ForbiddenException
 from app.models.download import (
     Downloader,
+    DownloadPlanAttempt,
     DownloadTask,
     OfflineDownloadErrorKind,
     OfflineDownloadJob,
 )
 from app.models.user import Permissions, UserInfo, UserRole
+from tests.agent_metrics import measure_reads
 from tests.helpers import memory_db
+from tests.test_mcp import application
+from tests.test_mcp import call as mcp_call
 
 ADMIN = cast(UserInfo, SimpleNamespace(id=1, role=UserRole.ADMIN))
 READER = cast(UserInfo, SimpleNamespace(id=2, role=UserRole.USER, perms=Permissions()))
@@ -179,6 +184,89 @@ def test_filters():
     asyncio.run(run())
 
 
+def test_subscription_tasks(network):
+    async def run():
+        async with application() as app:
+            downloader = await Downloader.create(
+                name="Alpha", config=CONFIG.format(name="Alpha"), priority=1
+            )
+            # attempts survive plan removal, including checks without any task
+            first, second, other, empty = [
+                await DownloadPlanAttempt.create(plan_id=plan_id, workflow_id=9)
+                for plan_id in (71, 71, 72, 71)
+            ]
+            saved = []
+            for attempt_id, failure, state in (
+                (first.id, True, "completed"),
+                (first.id, False, "completed"),
+                (second.id, None, "error"),
+                (second.id, True, "completed"),
+                (other.id, True, "completed"),
+                (None, True, "completed"),
+            ):
+                task = await DownloadTask.create(
+                    downloader=downloader,
+                    name="Lantern",
+                    state=state,
+                    dir="/private",
+                    last_transfer_failed=failure,
+                    plan_attempt_id=attempt_id,
+                    magnet_link="private-source",
+                    files=["private-file"],
+                )
+                saved.append(task.id)
+            before = await DownloadTask.all().values()
+            name = "list_download_tasks"
+            for filters, indexes in (
+                ({"plan_id": 71}, [0, 1, 2, 3]),
+                ({"plan_id": 71, "transfer_failed": True}, [0, 3]),
+                ({"plan_id": 71, "transfer_failed": False}, [1]),
+                ({"plan_id": 71, "name": "lan", "state": "error"}, [2]),
+                ({"attempt_id": first.id}, [0, 1]),
+                ({"attempt_id": second.id, "plan_id": 71}, [2, 3]),
+                ({"attempt_id": other.id, "plan_id": 71}, []),
+                ({"attempt_id": empty.id}, []),
+                ({"plan_id": 72}, [4]),
+                ({"plan_id": 999}, []),
+                ({"transfer_failed": True}, [0, 3, 4, 5]),
+            ):
+                async with measure_reads() as stats:
+                    result = await call(filters)
+                assert result["ok"] and 0 < stats["selects"] <= 5
+                data = result["data"]
+                external = (await mcp_call(app, name, filters))["structuredContent"]
+                assert data["total"] == external["total"] == len(indexes)
+                assert data["filters"].items() >= filters.items()
+                for page in (data, external):
+                    assert sorted(row["id"] for row in page["items"]) == [
+                        saved[i] for i in indexes
+                    ]
+                    assert "private" not in str(page)
+            params = {"plan_id": 71, "transfer_failed": True, "page_size": 1}
+            first_page = (await call(params))["data"]
+            assert first_page["next_page_num"] == 2 and first_page["total"] == 2
+            params["page_num"] = first_page["next_page_num"]
+            second_page = (await call(params))["data"]
+            assert second_page["next_page_num"] is None
+            assert {first_page["items"][0]["id"], second_page["items"][0]["id"]} == {
+                saved[0],
+                saved[3],
+            }
+            assert (await mcp_call(app, name, params))["structuredContent"]["items"][0][
+                "id"
+            ] == second_page["items"][0]["id"]
+            assert (await call({"plan_id": 71, "scope": "active"}))["data"][
+                "total"
+            ] == 1
+            assert (await call(params, READER))["error"]["code"] == "forbidden"
+            with pytest.raises(ForbiddenException):
+                await mcp_call(app, name, params, token="reader")
+            assert before == await DownloadTask.all().values()
+            network.assert_not_awaited()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize(
     ("page_num", "returned", "next_page"), [(1, 2, 2), (3, 1, None), (4, 0, None)]
 )
@@ -205,6 +293,37 @@ def test_empty():
             assert result["data"]["total"] == 0
             assert result["data"]["items"] == []
             assert result["data"]["downloaders"] == []
+
+    asyncio.run(run())
+
+
+def test_skip_manifests(monkeypatch):
+    async def run():
+        async with downloads() as fixture:
+            decoders = []
+            for model, name in (
+                (DownloadTask, "files"),
+                (DownloadTask, "transfer_targets"),
+                (DownloadTask, "creation_receipt"),
+                (OfflineDownloadJob, "manifest"),
+            ):
+                field = model._meta.fields_map[name]
+                decode = Mock(wraps=field.to_python_value)
+                monkeypatch.setattr(field, "to_python_value", decode)
+                decoders.append(decode)
+
+            page = await call()
+            detail = await call(
+                {"task_id": fixture.tasks["Broken tracker"].id},
+                name="get_download_task",
+            )
+
+            assert page["data"]["total"] == 7
+            assert (
+                detail["data"]["error_kind"] == OfflineDownloadErrorKind.REMOTE_FAILED
+            )
+            for decode in decoders:
+                decode.assert_not_called()
 
     asyncio.run(run())
 
@@ -354,6 +473,10 @@ def test_read_only(network):
         {"downloader_id": 0},
         {"name": "x" * 256},
         {"task_ids": [1]},
+        {"plan_id": True},
+        {"plan_id": 2**53},
+        {"attempt_id": 0},
+        {"transfer_failed": 1},
     ],
 )
 def test_invalid(arguments):
