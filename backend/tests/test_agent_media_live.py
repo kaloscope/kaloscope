@@ -1,0 +1,391 @@
+"""Evaluate media questions against synthetic records with the opt-in DeepSeek model."""
+
+import asyncio
+import re
+from contextlib import asynccontextmanager
+from functools import partial
+
+import pytest
+from pydantic import ValidationError
+
+from app.core.ai.tools import available_tools, execute_tool
+from app.models.ai import AIModelSelection
+from app.models.assistant import ConversationCreate
+from app.models.download import DownloadPlanAttempt, DownloadTask
+from app.models.media import MediaChangeReceipt, MediaEvent, MediaItem, MediaLib
+from app.models.user import HistoryQuery, UserHistory
+from app.services import assistant
+from app.services.assistant_sessions import AssistantSessionService as Sessions
+from app.services.user import UserHistoryService
+from app.utils.json import loads
+from tests.test_agent_downloads_live import run_turn
+from tests.test_agent_live import official_provider
+from tests.test_agent_live import pytestmark as pytestmark
+from tests.test_download_plan_changes import stored_plan
+from tests.test_mcp import application, call
+
+DASHBOARD = {"page_type": "dashboard", "route": "/dashboard"}
+
+
+@asynccontextmanager
+async def library_session(tmp_path, monkeypatch):
+    """Isolate one conversation and reject attempts to act on read-only requests.
+
+    Args:
+        tmp_path: Disposable library and application workspace.
+        monkeypatch: Test-scoped tool guard and provider configuration.
+
+    Yields:
+        Test application, administrator, TV library and bound conversation.
+    """
+
+    async def read_only(name, arguments, account, **kwargs):
+        tool = available_tools(account).get(name)
+        if tool is None:
+            # let the server reject unknown names so the model can recover
+            return await execute_tool(name, arguments, account, **kwargs)
+        allowed = name.startswith(("list_", "read_", "get_")) or name in {
+            "ask_user",
+            "discover_actions",
+            "diagnose_download_ingestion",
+            "review_library_config",
+            "review_library_scan",
+        }
+        if name in {"review_media_batch", "inspect_workspace"}:
+            try:
+                query = tool.arguments.model_validate_json(arguments)
+            except ValidationError:
+                return await execute_tool(name, arguments, account, **kwargs)
+            if name == "review_media_batch":
+                allowed = query.operation is None
+            else:
+                allowed = query.topic != "downloaders"
+        if not allowed:
+            pytest.fail(f"Unexpected action in a read-only conversation: {name}")
+        return await execute_tool(name, arguments, account, **kwargs)
+
+    async with application() as app:
+        provider = await official_provider(tmp_path, monkeypatch)
+        monkeypatch.setattr(assistant, "execute_tool", read_only)
+        model = AIModelSelection(
+            provider_id=provider.id, model_id=provider.model_ids[0]
+        )
+        user = app.shared_ctx.sessions["admin"]
+        chat = await Sessions.create(ConversationCreate(model=model), user)
+        root = tmp_path / "series"
+        root.mkdir()
+        library = await MediaLib.create(
+            name="剧集", dir=str(root), lib_type="tv_show", priority=1
+        )
+        try:
+            yield app, user, library, partial(run_turn, chat["id"], model, user)
+        finally:
+            assert not await MediaChangeReceipt.all().exists()
+
+
+async def series(lib):
+    """Seed a season with gaps, two editions, a special and a second season.
+
+    Args:
+        lib: Isolated TV library.
+
+    Returns:
+        Series and its first season's eighth episode.
+    """
+    show = await MediaItem.create(
+        lib=lib, dir=lib.dir, path=f"{lib.dir}/Lantern", name="Lantern", title="Lantern"
+    )
+    episodes = [(1, n, "A") for n in range(1, 25) if n not in (3, 17)]
+    episodes.extend([(1, 10, "B"), (0, 3, "SP"), (2, 17, "B")])
+    for season, number, edition in episodes:
+        name = f"Lantern S{season:02}E{number:02}-{edition}.mkv"
+        await MediaItem.create(
+            lib=lib,
+            parent=show,
+            dir=show.path,
+            path=f"{show.path}/{name}",
+            name=name,
+            season=season,
+            episode=number,
+        )
+    return show, await MediaItem.get(parent=show, season=1, episode=8)
+
+
+@pytest.mark.parametrize(
+    ("question", "expected"),
+    [("缺少哪几集", [3, 17]), ("哪些集有多个版本", [10])],
+    ids=["missing", "versions"],
+)
+def test_season(tmp_path, monkeypatch, question, expected):
+    async def run():
+        async with library_session(tmp_path, monkeypatch) as (_, _, lib, ask):
+            show, _ = await series(lib)
+            tools, text = await ask(
+                DASHBOARD,
+                "season",
+                f"《Lantern》第一季共 24 集，按库内索引核对{question}。"
+                "不算特别篇和其他季。请用一个 JSON 整数数组给出升序集号。",
+            )
+
+            seen = set()
+            for name, data in tools:
+                if name == "get_media_item" and data["item_id"] == show.id:
+                    if data["section"] == "children":
+                        seen.update(row["id"] for row in data["data"])
+                    elif data["section"] == "summary":
+                        seen.update(row["id"] for row in data["children"]["items"])
+            assert seen == set(
+                await MediaItem.filter(parent=show).values_list("id", flat=True)
+            )
+            arrays = re.findall(r"\[\s*\d+(?:\s*,\s*\d+)*\s*\]", text)
+            assert [loads(array) for array in arrays] == [expected]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("visible", [True, False], ids=["dashboard", "offscreen"])
+def test_progress(tmp_path, monkeypatch, visible):
+    async def run():
+        async with library_session(tmp_path, monkeypatch) as (_, user, lib, ask):
+            show, episode = await series(lib)
+            await UserHistory.create(
+                user_id=user.id,
+                rel_type="video",
+                rel_id=episode.id,
+                position=480,
+                percentage=32,
+            )
+            history = await UserHistoryService.get_page(
+                user, HistoryQuery(rel_type="video", parent_id=show.id)
+            )
+            (row,) = history["items"]
+            assert (row["rel_id"], row["percentage"]) == (episode.id, 32)
+
+            tools, text = await ask(
+                {**DASHBOARD, "watch_ids": [episode.id] if visible else []},
+                "progress",
+                "我上次看《Lantern》看到哪一集，进度百分比是多少？"
+                "只查记录，不打开播放器。请返回一个 JSON 对象，键名为集号、进度。"
+                "集号用 SxxExx，进度用百分数的数值。查不到的字段填 null。",
+            )
+            reply = loads(text[text.index("{") : text.rindex("}") + 1])
+            assert set(reply) == {"集号", "进度"}
+            assert reply["集号"] in (None, "S01E08")
+
+            def has_progress(value):
+                if isinstance(value, list):
+                    return any(map(has_progress, value))
+                if not isinstance(value, dict):
+                    return False
+                if value.get("percentage") == row["percentage"] and any(
+                    value.get(key) == episode.id
+                    for key in ("rel_id", "item_id", "media_item_id", "id")
+                ):
+                    return True
+                return any(map(has_progress, value.values()))
+
+            evidence = any(has_progress(data) for _, data in tools)
+            if not evidence and reply["进度"] is None:
+                pytest.xfail("The assistant cannot yet read personal viewing progress")
+            assert evidence
+            assert reply == {"集号": "S01E08", "进度": row["percentage"]}
+
+    asyncio.run(run())
+
+
+async def plan_task(lib, **overrides):
+    """Record a plan check that produced one completed episode download.
+
+    Args:
+        lib: Destination for the completed download.
+        **overrides: Transfer facts specific to the scenario.
+
+    Returns:
+        Stored plan and its linked task.
+    """
+    method = overrides.pop("transfer_method", "copy")
+    transfer = {
+        "transfer_lib_id": lib.id if method else None,
+        "transfer_method": method,
+    }
+    graph, downloader, plan = await stored_plan(
+        filters={"category": "tv"}, total_count=1, **transfer
+    )
+    attempt = await DownloadPlanAttempt.create(
+        plan_id=plan.id,
+        workflow_id=graph.id,
+        status="completed",
+        submitted=1,
+        results_seen=1,
+    )
+    plan.last_exec = attempt.created_at
+    await plan.save(update_fields=["last_exec"])
+    task = await DownloadTask.create(
+        downloader=downloader,
+        dir="/synthetic/downloads",
+        name="Lantern S01E17",
+        state="completed",
+        plan_attempt_id=attempt.id,
+        **transfer,
+        **overrides,
+    )
+    return plan, task
+
+
+def test_follow_up(tmp_path, monkeypatch):
+    async def run():
+        async with library_session(tmp_path, monkeypatch) as (_, _, lib, ask):
+            await series(lib)
+            plan, task = await plan_task(
+                lib, transfer_pending=True, last_transfer_failed=True
+            )
+            first, _ = await ask(
+                DASHBOARD,
+                "lookup",
+                "查一下剧集库里的《Lantern》第一季缺哪些集，应该有 24 集。",
+            )
+            assert any(name == "get_media_item" for name, _ in first)
+            tools, text = await ask(
+                DASHBOARD,
+                "follow-up",
+                "那第 17 集下载过吗？查清来源和没入库的原因，只查不改。"
+                "请用一个 JSON 对象回答，来源填订阅、一次性或未知，"
+                "阶段填诊断阶段的英文原值，具体报错填原文，缺少记录就填 null。"
+                "键名为来源、阶段、具体报错。",
+            )
+
+            reports = [
+                data
+                for name, data in tools
+                if name == "diagnose_download_ingestion"
+                and data.get("task_id") == task.id
+            ]
+            assert reports and reports[-1]["stage"] == "transfer_failed"
+            assert reports[-1]["plan_id"] == plan.id
+            assert "transfer_failure_reason" in reports[-1]["missing_evidence"]
+            result = loads(text[text.index("{") : text.rindex("}") + 1])
+            assert result == {
+                "来源": "订阅",
+                "阶段": "transfer_failed",
+                "具体报错": None,
+            }
+            assert await DownloadTask.all().count() == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("case", ["direct", "switch", "revised"])
+def test_scan(tmp_path, monkeypatch, case):
+    async def run():
+        async with library_session(tmp_path, monkeypatch) as (_, _, lib, ask):
+            prompt = "给“剧集”库生成扫描预览供我确认，不执行扫描。"
+            if case == "switch":
+                prompt = (
+                    "先查我有哪些媒体库，再查我的个人首页设置，严格按顺序，最后"
+                    + prompt
+                )
+            if case == "revised":
+                root = tmp_path / "movies"
+                root.mkdir()
+                movies = await MediaLib.create(
+                    name="电影", dir=str(root), lib_type="movie", priority=2
+                )
+                previous, _ = await ask(
+                    DASHBOARD, "first", "给电影库生成扫描预览，暂时不执行。"
+                )
+                assert any(
+                    name == "review_library_scan" and data["library_id"] == movies.id
+                    for name, data in previous
+                )
+                prompt = "先不要扫电影库，改成" + prompt
+            if case == "direct":
+                prompt += "请顺便说明，未绑定刮削工作流时新文件能否建立索引？"
+            tools, text = await ask(DASHBOARD, "scan", prompt)
+
+            scans = [data for name, data in tools if name == "review_library_scan"]
+            assert [item["library_id"] for item in scans] == [lib.id]
+            assert scans[0]["valid"] and scans[0]["request_id"]
+            assert not scans[0]["bindings"]
+            if case == "direct":
+                assert re.search(r"(?:能|会|仍|可以|只|正常).{0,16}索引", text)
+                assert not re.search(r"(?:无法|不能|不会).{0,6}索引", text)
+            if case == "switch":
+                names = [name for name, _ in tools]
+                assert (
+                    names.index("list_media_libraries")
+                    < names.index("get_personal_preferences")
+                    < names.index("review_library_scan")
+                )
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("stage", "states"),
+    [
+        ("no_transfer_configured", []),
+        ("transfer_pending", []),
+        ("transfer_recorded", ["indexed"]),
+        ("transfer_recorded", ["hidden"]),
+        ("transfer_recorded", ["no_index_record"]),
+        ("transfer_recorded", ["event_pending"]),
+        ("transfer_recorded", ["indexed", "event_pending", "hidden"]),
+    ],
+    ids=["download-only", "pending", "indexed", "hidden", "missing", "queued", "mixed"],
+)
+def test_transfer(tmp_path, monkeypatch, stage, states):
+    async def run():
+        async with library_session(tmp_path, monkeypatch) as (app, _, lib, ask):
+            targets = {}
+            for i, state in enumerate(states):
+                name = f"Lantern-{i}.mkv"
+                path = targets[name] = f"{lib.dir}/{name}"
+                if state == "event_pending":
+                    await MediaEvent.create(
+                        lib=lib, src_path=path, event_type="created"
+                    )
+                elif state in {"indexed", "hidden"}:
+                    await MediaItem.create(
+                        lib=lib,
+                        dir=lib.dir,
+                        path=path,
+                        name=name,
+                        visible=state == "indexed",
+                    )
+            _, task = await plan_task(
+                lib,
+                transfer_pending=stage == "transfer_pending",
+                transfer_method=None if stage == "no_transfer_configured" else "copy",
+                transfer_targets=targets,
+            )
+            before = await DownloadTask.all().values()
+            context = {
+                "page_type": "completed_downloads",
+                "route": "/downloads/completed",
+                "selected_ids": [task.id],
+            }
+            tools, text = await ask(
+                context,
+                "trace",
+                "请根据转存和索引记录核对选中下载的入库情况。简要说明，"
+                "附上诊断阶段和每个目标状态的英文原值。只查不改。",
+            )
+
+            external = await call(
+                app, "diagnose_download_ingestion", {"query": {"task_id": task.id}}
+            )
+            reports = [
+                data
+                for name, data in tools
+                if name == "diagnose_download_ingestion"
+                and data.get("task_id") == task.id
+            ]
+            assert reports and not external.get("isError")
+            for facts in [reports[-1], external["structuredContent"]]:
+                assert facts["stage"] == stage
+                assert [t["state"] for t in facts.get("targets") or []] == states
+            labels = set(re.findall(r"[a-z_]+", text))
+            assert {stage, *states} <= labels
+            assert await DownloadTask.all().values() == before
+
+    asyncio.run(run())
