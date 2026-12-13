@@ -520,6 +520,7 @@ def test_answer_scope(case):
 @pytest.mark.parametrize(
     "scenario",
     [
+        "before_search",
         "release",
         "no_matches",
         "no_downloader",
@@ -565,8 +566,11 @@ def test_subscription_questions(monkeypatch, scenario):
                 steps.append(("validate_download_plan", {"plan": {}}))
             elif scenario in {"questions", "ambiguous"}:
                 steps.append(("discover_actions", {"domain": "questions"}))
-            steps.append(("ask_user", question))
-            if scenario in {"release", "questions"}:
+            if scenario == "before_search":
+                steps.insert(0, ("ask_user", question))
+            else:
+                steps.append(("ask_user", question))
+            if scenario in {"before_search", "release", "questions"}:
                 steps.append(
                     (
                         "validate_download_plan",
@@ -612,7 +616,10 @@ def test_subscription_questions(monkeypatch, scenario):
             ]
             assert events[-1].event == "done"
             results = [event.data for event in events if event.event == "tool_result"]
-            assert results[0]["ok"] and search.await_count == 1
+            search_index = 1 if scenario == "before_search" else 0
+            assert search.await_count == 1
+            assert results[search_index]["name"] == "search_indexer"
+            assert results[search_index]["ok"]
             assert searches
             for schema in searches:
                 assert ("sources=true" in schema["description"]) == (
@@ -622,15 +629,18 @@ def test_subscription_questions(monkeypatch, scenario):
                     scenario == "search"
                 )
             if available:
-                assert "validate_download_plan" in catalogs[1]
-                assert "ask_user" not in catalogs[1]
+                assert "validate_download_plan" in catalogs[search_index + 1]
+                assert "ask_user" not in catalogs[search_index + 1]
             if scenario in {"questions", "ambiguous"}:
                 assert {"ask_user", "validate_download_plan"} <= catalogs[2]
-            if scenario in {"release", "questions"}:
+            if scenario in {"before_search", "release", "questions"}:
                 rejected = next(item for item in results if item["name"] == "ask_user")
                 assert rejected["error"]["code"] == "bad_request"
+                if scenario == "before_search":
+                    assert "search_indexer" in rejected["error"]["guidance"]
                 assert "validate_download_plan" in rejected["error"]["guidance"]
                 assert results[-1]["data"]["subscription"]
+                assert sum(r["name"] == "ask_user" and r["ok"] for r in results) == 1
             else:
                 assert "ask_user" in catalogs[-1]
                 assert "subscription" not in results[-1]["data"]

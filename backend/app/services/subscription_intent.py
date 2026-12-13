@@ -169,7 +169,7 @@ def asks_for_release(arguments: str) -> bool:
     """Recognize a model-authored question about subscription release preferences.
 
     Args:
-        arguments: Raw `ask_user` arguments proposed after a successful search.
+        arguments: Raw `ask_user` arguments proposed by the model.
 
     Returns:
         Whether any question concerns a release group or edition. Leave invalid
