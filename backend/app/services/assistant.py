@@ -682,6 +682,7 @@ class AssistantService:
             or mode is not None
             or bool(ONE_TIME_DOWNLOAD.match(turn.prompt.lstrip()))
         )
+        needs_release_search = mode == "order" and not (answer_only or confirmed)
         subscription_preview = False
         named_replacement = None
         if (
@@ -791,7 +792,8 @@ class AssistantService:
                         "content": (
                             "Use available tools directly. If plan tools are missing, "
                             "call discover_actions(downloads). Check the title, "
-                            "overlap, downloader options and search results. "
+                            "overlap and downloader options. Use search_indexer "
+                            "before offering release choices. "
                             "Call validate_download_plan with plan.graph_id set to "
                             "the indexer workflow_id. It asks about releases and "
                             "destinations together. Use preview defaults, no transfer "
@@ -1190,12 +1192,20 @@ class AssistantService:
                 elif (
                     call.function.name == "ask_user"
                     and call is not question_call
-                    and subscription_choices
-                    and (validate_first or asks_for_release(call.function.arguments))
+                    and (
+                        validate_first
+                        or (
+                            (needs_release_search or subscription_choices)
+                            and asks_for_release(call.function.arguments)
+                        )
+                    )
                 ):
                     result = tool_error(
                         ErrorCode.BAD_REQUEST,
-                        "Call validate_download_plan for subscription choices. "
+                        "Call search_indexer first, then validate_download_plan "
+                        "to offer release choices from actual results."
+                        if needs_release_search
+                        else "Call validate_download_plan for subscription choices. "
                         "Use discover_actions(questions) for other blockers.",
                     )
                 elif navigate_away:
@@ -1247,6 +1257,9 @@ class AssistantService:
                         ),
                     )
                 if pending_subscription and call.function.name == "search_indexer":
+                    # the search may reveal missing inputs that require a question
+                    if result["ok"]:
+                        needs_release_search = False
                     preview = result.get("data") or {}
                     defaults = (preview.get("subscription") or {}).get("defaults") or {}
                     subscription_preview = bool(
