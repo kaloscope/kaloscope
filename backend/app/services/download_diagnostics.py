@@ -17,7 +17,7 @@ from app.models.download import (
     OfflineDownloadJob,
 )
 from app.models.flow import GraphState
-from app.models.media import MediaEvent, MediaItem
+from app.models.media import IndexState, MediaEvent, MediaItem
 from app.models.user import UserInfo
 from app.services.media import MediaItemService
 
@@ -49,6 +49,27 @@ class IngestionQuery(BaseModel):
         return self
 
 
+def stopped_error(event_type: str, payload: dict | None) -> str | None:
+    """Read why a queued media task stopped, if it will not continue by itself.
+
+    Args:
+        event_type: Kind of the stored media event.
+        payload: Its saved work and outcome.
+
+    Returns:
+        The stored error code, or `None` while the task is waiting, running or
+        scheduled for another automatic attempt.
+    """
+    payload = payload or {}
+    error = payload.get("error_code")
+    if event_type == "reconcile" and payload.get("state") != "failed":
+        return None
+    if "organize_ids" in payload and error != "invalid_metadata":
+        # organization is attempted again until it succeeds
+        return None
+    return error
+
+
 async def task_evidence(task: DownloadTask, page: int = 1) -> dict:
     """Read a task and the current index for a page of recorded transfer paths.
 
@@ -57,8 +78,11 @@ async def task_evidence(task: DownloadTask, page: int = 1) -> dict:
         page: One-based destination page; each page contains up to 25 unique paths.
 
     Returns:
-        Transfer, index, and pending event evidence without exposing source URLs.
+        Transfer, index, and media event evidence without exposing source URLs.
         Report an indexed child only if its parent is visible in the same library.
+        Novel and comic scans run per work, so they count for every file they
+        cover. Failed events carry the stored error code and need attention;
+        pending ones still run on their own.
     """
     targets = list(dict.fromkeys((task.transfer_targets or {}).values()))
     paths = targets[(page - 1) * 25 : page * 25]
@@ -116,34 +140,57 @@ async def task_evidence(task: DownloadTask, page: int = 1) -> dict:
         visible = matches.filter(MediaItemService.visible_filter()).values("id")
         rows = await matches.annotate(
             accessible=Case(When(id__in=Subquery(visible), then=True), default=False)
-        ).values("id", "path", "accessible", "index_state")
+        ).values("id", "path", "accessible", "index_state", "index_error")
         indexed = {row["path"]: row for row in rows}
-        events = (
-            await MediaEvent.filter(
-                Q(src_path__in=paths) | Q(dest_path__in=paths),
-                lib_id=task.transfer_lib_id,
-            )
-            .distinct()
-            .values("src_path", "dest_path", "event_type")
-        )
+        # a reading scan is stored under its work, not under each transferred file
+        folders = {str(parent) for path in paths for parent in Path(path).parents}
+        events = await MediaEvent.filter(
+            Q(src_path__in=paths)
+            | Q(dest_path__in=paths)
+            | Q(event_type="reconcile", src_path__in=folders),
+            lib_id=task.transfer_lib_id,
+        ).values("src_path", "dest_path", "event_type", "payload")
         pending = {path: set() for path in paths}
+        failed = {path: {} for path in paths}
         for event in events:
-            for path in (event["src_path"], event["dest_path"]):
-                if path in pending:
-                    pending[path].add(event["event_type"])
+            kind = event["event_type"]
+            error = stopped_error(kind, event["payload"])
+            for path in paths:
+                if kind == "reconcile":
+                    scopes = (event["payload"] or {}).get("targets", [])
+                    if not any(Path(path).is_relative_to(scope) for scope in scopes):
+                        continue
+                    row = indexed.get(path)
+                    if error and row and row["index_state"] == IndexState.READY:
+                        # the scan stopped on another file of the same work
+                        continue
+                elif path not in (event["src_path"], event["dest_path"]):
+                    continue
+                if error is None:
+                    pending[path].add(kind)
+                else:
+                    failed[path][kind] = error
         destinations = []
         for path in paths:
             row = indexed.get(path)
-            state = "event_pending" if pending[path] else "no_index_record"
             if row:
                 state = "indexed" if row["accessible"] else "hidden"
+            elif pending[path]:
+                state = "event_pending"
+            else:
+                state = "event_failed" if failed[path] else "no_index_record"
             destinations.append(
                 {
                     "filename": Path(path).name[:256],
                     "media_item_id": row["id"] if row else None,
                     "state": state,
                     "pending_events": sorted(pending[path]),
+                    "failed_events": [
+                        {"event_type": kind, "error_code": failed[path][kind]}
+                        for kind in sorted(failed[path])
+                    ],
                     "reading_index_state": row["index_state"] if row else None,
+                    "reading_index_error": row["index_error"] if row else None,
                 }
             )
         result["targets"] = destinations

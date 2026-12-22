@@ -468,18 +468,20 @@ def test_tool_failure_recovery(monkeypatch, name, arguments, code):
 
 
 @pytest.mark.parametrize(
-    ("status", "code"),
+    ("status", "code", "waits"),
     [
-        (401, "ai_auth_failed"),
-        (403, "ai_auth_failed"),
-        (429, "ai_rate_limited"),
-        (400, "ai_request_rejected"),
-        (500, "ai_request_failed"),
-        (302, "ai_request_failed"),
+        (401, "ai_auth_failed", []),
+        (403, "ai_auth_failed", []),
+        (429, "ai_rate_limited", [1, 2, 4]),
+        (400, "ai_request_rejected", []),
+        (500, "ai_request_failed", [1, 2, 4]),
+        (302, "ai_request_failed", []),
     ],
 )
-def test_http_errors(monkeypatch, status, code):
+def test_http_errors(monkeypatch, caplog, status, code, waits):
     requests = []
+    sleep = AsyncMock()
+    monkeypatch.setattr(service.asyncio, "sleep", sleep)
 
     def handler(request):
         requests.append(request)
@@ -492,12 +494,71 @@ def test_http_errors(monkeypatch, status, code):
     configure(monkeypatch, handler)
     events = asyncio.run(collect())
 
-    assert len(requests) == 1
+    assert len(requests) == len(waits) + 1
+    assert [call.args[0] for call in sleep.await_args_list] == waits
     assert events[-1].event == "error"
     assert events[-1].data == {"code": code}
     assert "private upstream" not in json.dumps(
         [event.model_dump() for event in events]
     )
+    assert f"code={code} error=" in caplog.text and f"status={status}" in caplog.text
+    assert "private upstream" not in caplog.text and "private-key" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("replies", "waits", "error"),
+    [
+        ([(429, None), (503, None)], [1, 2], None),
+        ([(429, "7")], [7], None),
+        ([(429, "Wed, 21 Oct 2015 07:28:00 GMT"), (529, "nan")], [1, 2], None),
+        ([(529, "20"), (529, "20")], [20], "ai_request_failed"),
+        ([(429, "3600")], [], "ai_rate_limited"),
+        ([(429, "inf")], [], "ai_rate_limited"),
+    ],
+)
+def test_provider_retry(monkeypatch, replies, waits, error):
+    requests = []
+    sleep = AsyncMock()
+    monkeypatch.setattr(service.asyncio, "sleep", sleep)
+    refusals = [
+        httpx.Response(
+            status,
+            headers={"Retry-After": delay} if delay else {},
+            stream=EventStream([]),
+        )
+        for status, delay in replies
+    ]
+
+    def handler(request):
+        requests.append((request.headers["Authorization"], request.content))
+        if len(requests) <= len(refusals):
+            return refusals[len(requests) - 1]
+        return response([chunk({"role": "assistant", "content": "ok"}, "stop")])
+
+    configure(monkeypatch, handler)
+    events = asyncio.run(collect())
+
+    assert [call.args[0] for call in sleep.await_args_list] == waits
+    assert len(requests) == len(waits) + 1 and len(set(requests)) == 1
+    assert all(refusal.is_closed for refusal in refusals)
+    if error:
+        assert events[-1].data == {"code": error}
+    else:
+        assert events[-1].event == "done"
+        assert [e.data["text"] for e in events if e.event == "text_delta"] == ["ok"]
+
+
+def test_unexpected_failure(monkeypatch, caplog):
+    configure(monkeypatch, lambda _: pytest.fail("unexpected model request"))
+    monkeypatch.setattr(
+        service, "prepare_context", AsyncMock(side_effect=RuntimeError("broken index"))
+    )
+    events = asyncio.run(collect())
+
+    assert events[-1].data == {"code": "ai_response_invalid"}
+    record = next(r for r in caplog.records if "assistant.failed" in r.getMessage())
+    assert record.levelname == "ERROR" and "status=None" in record.getMessage()
+    assert record.exc_info and str(record.exc_info[1]) == "broken index"
 
 
 @pytest.mark.parametrize(
@@ -1157,24 +1218,60 @@ def test_byte_limits(monkeypatch, limit):
 
 
 def test_batch_limit(monkeypatch):
-    upstream = response(
-        [
-            chunk(
-                {
-                    "role": "assistant",
-                    "tool_calls": [call_delta(id=str(i), index=i) for i in range(9)],
-                }
-            ),
-            chunk(finish="tool_calls"),
-        ]
-    )
-    configure(monkeypatch, lambda _: upstream)
-    execute = AsyncMock()
+    requests = []
+
+    def handler(request):
+        requests.append(json.loads(request.content)["messages"])
+        ids = {1: range(10), 2: range(8, 10)}.get(len(requests))
+        if ids is None:
+            return response([chunk({"role": "assistant", "content": "ok"}, "stop")])
+        calls = [call_delta(id=str(id), index=i) for i, id in enumerate(ids)]
+        return response(
+            [
+                chunk({"role": "assistant", "tool_calls": calls}),
+                chunk(finish="tool_calls"),
+            ]
+        )
+
+    configure(monkeypatch, handler)
+    execute = AsyncMock(return_value={"ok": True, "data": {}})
     monkeypatch.setattr(service, "execute_tool", execute)
     events = asyncio.run(collect())
 
-    assert events[-1].data == {"code": "ai_assistant_limit"}
-    execute.assert_not_awaited()
+    assert events[-1].event == "done", events[-1].data
+    assert events[-1].data["tool_calls"] == execute.await_count == 10
+    exchange = [m for m in requests[1] if m["role"] in {"assistant", "tool"}]
+    kept = [str(i) for i in range(8)]
+    assert [call["id"] for call in exchange[0]["tool_calls"]] == kept
+    assert [message["tool_call_id"] for message in exchange[1:]] == kept
+    # the model learns which work is still open, but only until it reacts
+    assert requests[1][-1]["role"] == "system"
+    assert "2 did not" in requests[1][-1]["content"]
+    assert "did not" not in json.dumps(requests[2])
+
+
+def test_stop_with_calls(monkeypatch):
+    requests = []
+
+    def handler(request):
+        requests.append(json.loads(request.content)["messages"])
+        if len(requests) == 1:
+            return response(
+                [
+                    chunk({"role": "assistant", "tool_calls": [call_delta()]}),
+                    chunk(finish="stop"),
+                ]
+            )
+        return response([chunk({"role": "assistant", "content": "ok"}, "stop")])
+
+    configure(monkeypatch, handler)
+    execute = AsyncMock(return_value={"ok": True, "data": {}})
+    monkeypatch.setattr(service, "execute_tool", execute)
+    events = asyncio.run(collect())
+
+    assert events[-1].event == "done", events[-1].data
+    execute.assert_awaited_once()
+    assert requests[1][-1]["role"] == "tool"
 
 
 def test_remaining_tool_budget(monkeypatch):

@@ -165,6 +165,25 @@ def test_heartbeat_and_disconnect(application, monkeypatch):
     assert stopped == [True]
 
 
+def test_stream_crash(application, monkeypatch, caplog):
+    frames = []
+
+    async def stream(*_):
+        yield AssistantEvent(event="start", data={"turn_id": "test"})
+        raise RuntimeError("broken index")
+
+    async def send(frame):
+        frames.append(frame)
+
+    monkeypatch.setattr(
+        Request, "respond", AsyncMock(return_value=SimpleNamespace(send=send))
+    )
+    asyncio.run(routes.serve_events(request(application), stream()))
+
+    assert frames[-1] == 'event: error\ndata: {"code":"internal_server_error"}\n\n'
+    assert "broken index" in caplog.text and "broken index" not in "".join(frames)
+
+
 def test_cancel_backpressure(application, monkeypatch):
     async def run():
         sending = asyncio.Event()

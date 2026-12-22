@@ -2,7 +2,7 @@
 
 import asyncio
 from contextlib import asynccontextmanager
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock
@@ -32,6 +32,7 @@ from app.models.assistant import (
     AssistantTurn,
     AssistantTurnRequest,
     ConversationCreate,
+    media_resource,
 )
 from app.models.download import Downloader, DownloadTask
 from app.models.flow import FlowGraph, FlowLog, GraphDocument, GraphNode, GraphQuery
@@ -257,8 +258,8 @@ def test_turn_tool_calls():
                 ConversationCreate.model_validate({"model": MODEL}), owner
             )
             calls = {}
-            # the missing workflow hides the last turn's tool records
-            for index, resources in enumerate([[], [], [999]]):
+            # an unknown reference hides the last turn's tool records
+            for index, resources in enumerate([[], [], ["unknown:1"]]):
                 turn = await AssistantTurn.create(
                     conversation_id=conversation["id"],
                     request_id=f"request-{index}",
@@ -2668,54 +2669,346 @@ def test_summary_history_sources(monkeypatch, reference):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("deleted", [False, True])
-def test_permission_revocation(deleted):
+@pytest.mark.parametrize(
+    ("role", "deleted"), [("user", False), ("user", True), ("admin", True)]
+)
+def test_permission_revocation(role, deleted):
     async def run():
         async with database() as (owner, _):
             graph = await FlowGraph.create(
                 name="Private graph", category="schedule", state="draft"
             )
+            lib = await MediaLib.create(
+                name="Private", dir="/private", lib_type="movie", priority=1
+            )
+            sources = [graph.id, media_resource(lib.id)]
             conversation = await Sessions.create(
                 ConversationCreate.model_validate({"model": MODEL}), owner
             )
             original = await Sessions.begin(
                 conversation["id"], request("original"), owner
             )
-            await Sessions.record_resources(original, [graph.id])
+            await Sessions.record_resources(original, sources)
             await Sessions.finish(
                 original, content="private historical output", status="complete"
             )
             await AssistantConversation.filter(id=conversation["id"]).update(
                 summary={"goals": ["private summary"]},
-                summary_resources=[graph.id],
+                summary_resources=sources,
                 summary_through=original.id,
             )
             if deleted:
                 await FlowGraph.filter(id=graph.id).delete()
-            else:
-                owner.role = UserRole.USER
-                owner.perms = None
+                await MediaLib.filter(id=lib.id).delete()
+            owner.role = role
+            owner.perms = None
+            # only an administrator could always read what no longer exists
+            readable = role == "admin"
             current = await Sessions.begin(conversation["id"], request("new"), owner)
             create = AsyncMock()
             client = completion_client(create)
             messages, _, _ = await history.prepare_context(
                 client, current, owner, "system", [], None
             )
-            assert "private" not in dumps(messages).decode()
-            assert (await Sessions.owned(conversation["id"], owner)).summary == {}
+            assert ("private summary" in dumps(messages).decode()) is readable
+            saved = await Sessions.owned(conversation["id"], owner)
+            assert bool(saved.summary) is readable
             create.assert_not_awaited()
             record = (await Sessions.turns(conversation["id"], owner))["items"][0]
-            assert record["content"] == ""
-            denied = await tools.execute_tool(
+            assert record["content"] == (
+                "private historical output" if readable else ""
+            )
+            result = await tools.execute_tool(
                 "read_conversation_history",
                 dumps({"turn_id": original.id}).decode(),
                 owner,
                 conversation_id=conversation["id"],
                 call_id="test",
             )
-            assert denied["error"]["code"] == (
-                "permission_denied" if deleted else "forbidden"
+            assert result["ok"] is readable
+            if not readable:
+                assert result["error"]["code"] == "forbidden"
+
+            assert await Sessions.allowed(sources, owner) is readable
+            assert not await Sessions.allowed([*sources, "unknown:1"], owner)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "context",
+    [
+        {"page_type": "media_library", "route": "/medialibs/7", "resource_id": 7},
+        {
+            "page_type": "workflows",
+            "route": "/settings/workflows/graphs",
+            "selected_ids": [7],
+        },
+    ],
+)
+def test_deleted_page(context):
+    async def run():
+        async with database() as (owner, _):
+            conversation = await Sessions.create(
+                ConversationCreate.model_validate({"model": MODEL}), owner
             )
+
+            with pytest.raises(KaloscopeException, match="permission_denied"):
+                await Sessions.begin(
+                    conversation["id"], request(context=context), owner
+                )
+
+            assert not await AssistantTurn.exists(conversation_id=conversation["id"])
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("preset", [AIProviderPreset.OPENAI, AIProviderPreset.DEEPSEEK])
+def test_unfinished_followup(monkeypatch, preset):
+    bodies = []
+
+    def handler(upstream):
+        bodies.append(loads(upstream.content))
+        if len(bodies) == 1:
+            return response(
+                [
+                    chunk({"role": "assistant", "content": "Looking it up."}),
+                    chunk({"tool_calls": [call_delta("list_workflows")]}, "tool_calls"),
+                ]
+            )
+        if len(bodies) == 2:
+            # a distant reset ends this turn without another attempt
+            return httpx.Response(429, headers={"Retry-After": "3600"})
+        return response([chunk({"role": "assistant", "content": "Done."}, "stop")])
+
+    configure(monkeypatch, handler, preset=preset, cloud_budget=True)
+    listed = {"ok": True, "data": {"total": 1, "items": [{"id": 5, "name": "Nightly"}]}}
+    monkeypatch.setattr(
+        "app.services.assistant.execute_tool", AsyncMock(return_value=listed)
+    )
+
+    async def run():
+        async with database() as (owner, _):
+            chat = await AssistantConversation.create(user_id=owner.id, title="Chat")
+            endings = []
+            for key, prompt in (("first", "Check my workflows"), ("second", "Go on")):
+                stream = AssistantService.persistent_stream(
+                    chat.id, request(key, prompt=prompt), owner
+                )
+                endings.append([event async for event in stream][-1])
+
+            assert endings[0].data == {"code": "ai_rate_limited"}
+            assert endings[1].event == "done", endings[1].data
+            messages = bodies[2]["messages"]
+            assert messages[-1]["content"] == "Go on"
+            assert messages[1]["content"] == "Check my workflows"
+            report = messages[2]["content"]
+            assert report.startswith("Unfinished turn facts")
+            facts = loads(report.split("\n", 1)[1])
+            assert facts["error"] == "ai_rate_limited"
+            assert facts["partial_reply"] == "Looking it up."
+            assert "Nightly" in dumps(facts["tools"][0]["result"]).decode()
+            # an unfinished reply is never presented as the assistant's own words
+            assert all(message["role"] != "assistant" for message in messages)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("retry", [False, True])
+def test_attempt_history(retry):
+    async def run():
+        async with database() as (owner, _):
+            chat = await AssistantConversation.create(user_id=owner.id, title="Chat")
+            saved = {}
+            for key, status, error, previous in (
+                ("solved-1", "error", "ai_timeout", None),
+                ("solved-2", "interrupted", "assistant_stream_interrupted", "solved-1"),
+                ("solved-3", "complete", None, "solved-2"),
+                ("refused-1", "error", "ai_output_refused", None),
+                ("rejected-1", "error", "ai_request_rejected", None),
+                ("open-1", "error", "ai_timeout", None),
+                ("open-2", "error", "ai_rate_limited", "open-1"),
+            ):
+                saved[key] = await AssistantTurn.create(
+                    conversation=chat,
+                    request_id=key,
+                    prompt=f"Request {key.split('-')[0]}",
+                    content=f"answer-{key}",
+                    status=status,
+                    error=error,
+                    retry_of=previous and saved[previous].id,
+                )
+            body = request("next", prompt="Request open" if retry else "Go on")
+            if retry:
+                body.retry_of = str(saved["open-2"].id)
+            current = await Sessions.begin(chat.id, body, owner)
+
+            messages, _, _ = await history.prepare_context(
+                None, current, owner, "system", [], None
+            )
+
+            text = dumps(messages).decode()
+            assert [key for key in saved if f"answer-{key}" in text] == [
+                "solved-3",
+                "open-1",
+                "open-2",
+            ]
+            prompts = [m["content"] for m in messages if "Request" in m["content"]]
+            assert prompts == ["Request solved", "Request open"]
+            assert (messages[-1]["content"] == "Request open") is retry
+
+    asyncio.run(run())
+
+
+async def summarize(**kwargs):
+    """Summarize history the way a provider would, within the floor budget.
+
+    Args:
+        **kwargs: Completion request whose last message lists the turns.
+
+    Returns:
+        A completed response naming every submitted turn.
+    """
+    messages = kwargs["messages"]
+    assert history.context_size(messages, []) <= 32000 - 4096
+    source = loads(messages[-1]["content"])
+    summary = {"goals": ["Keep going."], "source_turn_ids": source["turn_ids"]}
+    message = SimpleNamespace(content=dumps(summary).decode())
+    return SimpleNamespace(
+        usage=None, choices=[SimpleNamespace(finish_reason="stop", message=message)]
+    )
+
+
+@pytest.mark.parametrize("compacted", [False, True])
+def test_interrupted_change(monkeypatch, compacted):
+    monkeypatch.setattr(history, "budgets", lambda *_a, **_kw: (32000, 4096))
+    request_id = "7f1b7a52-0d3c-4c53-9d2e-7f6a1f0c9b11"
+    calls = {
+        "malformed": '{"request_id": ',
+        "nested": '{"change": {"request_id": "1"}}',
+        "change": dumps({"request_id": request_id, "confirmed": True}).decode(),
+    }
+
+    async def run():
+        async with database() as (owner, _):
+            chat = await AssistantConversation.create(user_id=owner.id, title="Chat")
+            stopped = await AssistantTurn.create(
+                conversation=chat,
+                request_id="stopped",
+                prompt="Yes, save it. " * 100,
+                status="interrupted",
+                error="assistant_stream_interrupted",
+            )
+            for call_id, arguments in calls.items():
+                await AssistantToolCall.create(
+                    turn=stopped,
+                    call_id=call_id,
+                    name="apply_media_change",
+                    arguments=arguments,
+                    status="interrupted",
+                )
+            current = await Sessions.begin(chat.id, request("next"), owner)
+
+            # larger instructions leave too little room for the original turn
+            system = "s" * (21000 if compacted else 100)
+            messages, _, changed = await history.prepare_context(
+                completion_client(AsyncMock(side_effect=summarize)),
+                current,
+                owner,
+                system,
+                [],
+                None,
+            )
+
+            assert changed is compacted
+            report = loads(messages[-3]["content"].split("\n", 1)[1])
+            facts = {
+                fact["id"]: fact for fact in report["facts" if compacted else "tools"]
+            }
+            assert [fact["status"] for fact in facts.values()] == ["interrupted"] * 3
+            # repeating the same request reports its outcome instead of saving twice
+            assert facts["change"]["request_id"] == request_id
+            assert not any(
+                "request_id" in facts[key] for key in ("malformed", "nested")
+            )
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("character", ["a", '"', "剧"])
+def test_unfinished_size(monkeypatch, character):
+    monkeypatch.setattr(history, "budgets", lambda *_a, **_kw: (32000, 4096))
+    text = character * 30000
+
+    async def run():
+        async with database() as (owner, _):
+            chat = await AssistantConversation.create(user_id=owner.id, title="Chat")
+            failed = await AssistantTurn.create(
+                conversation=chat,
+                request_id="oversized",
+                prompt=text,
+                content=text,
+                context={"page_type": "dashboard", "notes": [text]},
+                status="error",
+                error="assistant_context_limit",
+            )
+            for index in range(16):
+                data = {f"field-{n}": text[:1000] for n in range(4)}
+                await AssistantToolCall.create(
+                    turn=failed,
+                    call_id=f"call-{index}",
+                    name="get_media_item",
+                    arguments="{}",
+                    status="complete",
+                    result={"id": f"call-{index}", "ok": True, "data": data},
+                )
+            current = await Sessions.begin(chat.id, request("next"), owner)
+
+            messages, _, compacted = await history.prepare_context(
+                completion_client(AsyncMock(side_effect=summarize)),
+                current,
+                owner,
+                "s" * 20000,
+                [],
+                None,
+            )
+
+            assert compacted
+            assert messages[-1]["content"] == "Continue"
+            saved = await Sessions.owned(chat.id, owner)
+            assert saved.summary_through == failed.id
+
+    asyncio.run(run())
+
+
+UNREPORTED = "Now: 2025-12-31T23:30+00:00 Wed, user timezone not reported"
+
+
+@pytest.mark.parametrize(
+    ("zone", "expected"),
+    [
+        (
+            "Asia/Shanghai",
+            "Now: 2026-01-01T07:30+08:00 Thu, Asia/Shanghai",
+        ),
+        ("Mars/Olympus", UNREPORTED),
+        ("../../etc/passwd", UNREPORTED),
+        (None, UNREPORTED),
+    ],
+)
+def test_current_time(zone, expected):
+    async def run():
+        async with database() as (owner, _):
+            chat = await AssistantConversation.create(user_id=owner.id, title="Chat")
+            turn = await Sessions.begin(chat.id, request(timezone=zone), owner)
+            turn.created_at = datetime(2025, 12, 31, 23, 30, tzinfo=UTC)
+
+            messages, _, _ = await history.prepare_context(
+                None, turn, owner, "system", [], None
+            )
+
+            assert messages[-2] == {"role": "user", "content": expected}
+            assert messages[-1] == {"role": "user", "content": "Continue"}
 
     asyncio.run(run())
 

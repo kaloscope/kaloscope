@@ -8,6 +8,7 @@ from uuid import UUID
 
 from sanic import Blueprint, HTTPResponse, Request, json
 from sanic.exceptions import ServerError
+from sanic.log import logger
 from sanic_ext import validate
 
 from app.core.decorators import authorize
@@ -90,6 +91,7 @@ async def serve_events(
                 async for event in source:
                     await queue.put(event)
         except Exception:
+            logger.exception("assistant.stream_failed")
             await queue.put(
                 AssistantEvent(event="error", data={"code": "internal_server_error"})
             )

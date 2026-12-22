@@ -1,8 +1,10 @@
 """Persist account-owned assistant conversations and immutable graph snapshots."""
 
 import hashlib
+from contextlib import suppress
 from datetime import timedelta
 from typing import Any
+from uuid import UUID
 
 from tortoise import timezone
 from tortoise.expressions import Q
@@ -36,7 +38,7 @@ from app.services.flow import FlowGraphService
 from app.services.media import MediaLibService
 from app.services.review_common import reserve_writer
 from app.services.subscription_choices import first_check_pending, first_check_summary
-from app.utils.json import dumps
+from app.utils.json import dumps, loads
 
 # retain ownership while a reasoning model has no public text to checkpoint
 LEASE_SECONDS = TURN_TIMEOUT + 60
@@ -286,17 +288,23 @@ class AssistantSessionService:
                 raise KaloscopeException(ErrorCode.ASSISTANT_BUSY, status_code=409)
 
     @classmethod
-    async def allowed(cls, resource_ids: list[int | str], user: UserInfo) -> bool:
+    async def allowed(
+        cls, resource_ids: list[int | str], user: UserInfo, *, existing: bool = False
+    ) -> bool:
         """Recheck historical business resources before revealing their stored content.
 
         Args:
             resource_ids: Resources contributing to one record or checkpoint: bare
                 workflow IDs, media library references, or the download task grant.
             user: Account with current permissions.
+            existing: Whether every resource must still exist, as for the page
+                submitted with a new request.
 
         Returns:
-            Whether all source resources remain accessible. Unknown reference
-            types are treated as inaccessible.
+            Whether all source resources remain accessible. A deleted resource
+            keeps its history readable to administrators, who need no grant for it.
+            Other accounts lose that history, and unknown reference types are
+            treated as inaccessible.
         """
         for resource_id in set(resource_ids):
             try:
@@ -312,6 +320,12 @@ class AssistantSessionService:
             except KaloscopeException as exc:
                 if exc.status_code not in (403, 404):
                     raise
+                if (
+                    exc.status_code == 404
+                    and user.role == UserRole.ADMIN
+                    and not existing
+                ):
+                    continue
                 return False
         return True
 
@@ -364,6 +378,30 @@ class AssistantSessionService:
             ).order_by("id"):
                 grouped.setdefault(call.turn_id, []).append(call)
         return grouped
+
+    @classmethod
+    async def request_ids(cls, readable: set[int]) -> dict[str, str]:
+        """Find the reviewed changes that calls of unfinished turns tried to apply.
+
+        Repeating a change with its original request ID returns the stored outcome,
+        so a later turn needs that ID when the first response was lost.
+
+        Args:
+            readable: Unfinished turns among those from `readable_turn_ids`.
+
+        Returns:
+            Valid request IDs by call ID; calls without one are omitted.
+        """
+        found = {}
+        if readable:
+            rows = await AssistantToolCall.filter(
+                turn_id__in=readable, arguments__contains='"request_id"'
+            ).values_list("call_id", "arguments")
+            for call_id, arguments in rows:
+                # the model wrote these arguments, so they can be malformed
+                with suppress(ValueError, TypeError, AttributeError):
+                    found[call_id] = str(UUID(loads(arguments).get("request_id")))
+        return found
 
     @classmethod
     async def turns(
@@ -746,7 +784,7 @@ class AssistantSessionService:
             elif context["page_type"] in {"active_downloads", "completed_downloads"}:
                 resource_ids.append("admin:downloads")
 
-            if not await cls.allowed(resource_ids, user):
+            if not await cls.allowed(resource_ids, user, existing=True):
                 raise KaloscopeException(ErrorCode.PERMISSION_DENIED, status_code=403)
             if context["page_type"] == "workflow_jobs" and context["selected_job"]:
                 selected = context["selected_job"]
@@ -837,6 +875,7 @@ class AssistantSessionService:
                 resource_ids=resource_ids,
                 retry_of=retry_id,
             )
+            turn.timezone = body.timezone
             if not conversation.title:
                 await AssistantConversation.filter(id=conversation_id).update(
                     title=body.prompt.strip()[:120]

@@ -515,6 +515,8 @@ export async function sendAssistant(
         prompt,
         request_id: turn.id,
         context: submittedContext,
+        // resolves requests such as "tonight at 8" in the user's own time
+        timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
         ...(answerTo ? { answer_to: answerTo } : {}),
         // a completed turn cannot be retried, so its prompt starts a fresh request
         ...(retry?.serverId && retry.status !== 'complete' ? { retry_of: retry.serverId } : {})
