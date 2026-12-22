@@ -54,6 +54,31 @@ async def database():
         yield
 
 
+@pytest.mark.parametrize(
+    ("error", "code", "level"),
+    [
+        (RuntimeError("broken index"), "internal_server_error", "ERROR"),
+        (KeyError("broken index"), "bad_request", "WARNING"),
+        (TypeError("broken index"), "bad_request", "WARNING"),
+    ],
+)
+def test_tool_crash(monkeypatch, caplog, error, code, level):
+    monkeypatch.setattr(tools, "read_history", AsyncMock(side_effect=error))
+
+    result = asyncio.run(
+        tools.execute_tool(
+            "read_conversation_history", "{}", ADMIN, conversation_id=1, call_id="crash"
+        )
+    )
+
+    assert result["error"]["code"] == code
+    assert "broken index" not in json.dumps(result)
+    record = caplog.records[-1]
+    assert "call=crash tool=read_conversation_history" in record.getMessage()
+    assert record.levelname == level
+    assert record.exc_info and record.exc_info[1] is error
+
+
 async def record_call(call_id: str, retry_of: AssistantTurn | None = None):
     """Persist a running tool call in a new turn, as the runtime does before execution.
 

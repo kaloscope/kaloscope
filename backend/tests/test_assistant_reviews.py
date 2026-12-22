@@ -174,6 +174,27 @@ def test_subscription_history():
     asyncio.run(run())
 
 
+def test_deleted_workflow():
+    async def run():
+        async with database() as (owner, _):
+            graph, _, settings = await fixture_plan()
+            turn, call, data = await proposal(owner, settings.plan)
+            await AssistantTurn.filter(id=turn.id).update(resource_ids=[graph.id])
+            await graph.delete()
+            approve = PlanReviewDecision(
+                request_id=UUID(data["request_id"]), approve=True
+            )
+
+            # the card stays readable, but approving it cannot create anything
+            assert (await assistant_review(call.call_id, owner))["status"] == "reviewed"
+            assert (await assistant_review(call.call_id, owner, approve))[
+                "status"
+            ] == "stale"
+            assert not await DownloadPlan.all().exists()
+
+    asyncio.run(run())
+
+
 def test_superseded():
     async def run():
         async with database() as (owner, _):

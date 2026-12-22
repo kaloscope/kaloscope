@@ -18,6 +18,7 @@ from pydantic import (
     model_validator,
 )
 from pydantic.json_schema import SkipJsonSchema
+from sanic.log import logger
 from tortoise.transactions import in_transaction
 
 from app.core.ai.catalog import (
@@ -1910,6 +1911,10 @@ async def execute_tool(
             "list or record before retrying. Do not guess IDs or versions.",
         )
     except (ValueError, KeyError, IndexError, TypeError):
+        # usually a wrong reference, but a defect here raises the same errors
+        logger.warning(
+            "assistant.tool_invalid call=%s tool=%s", call_id, name, exc_info=True
+        )
         return tool_error(
             ErrorCode.BAD_REQUEST,
             "Check the referenced IDs, paths, and ordered changes. "
@@ -1920,6 +1925,7 @@ async def execute_tool(
             ErrorCode.AI_TIMEOUT, "The tool timed out; report the failure."
         )
     except Exception:
+        logger.exception("assistant.tool_failed call=%s tool=%s", call_id, name)
         return tool_error(
             ErrorCode.INTERNAL_SERVER_ERROR, "The tool failed; report the failure."
         )

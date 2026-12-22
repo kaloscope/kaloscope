@@ -1,8 +1,9 @@
 """Define owned assistant conversations, immutable snapshots, and requests."""
 
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Self
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from tortoise.fields import (
     CharField,
     DatetimeField,
@@ -405,6 +406,9 @@ class AssistantConversation(TortoiseModel):
 class AssistantTurn(TortoiseModel):
     """Retain the original request and response, including interrupted attempts."""
 
+    # the browser reports its zone with every request, so it is not stored
+    timezone: str | None = None
+
     if TYPE_CHECKING:
         conversation_id: int
 
@@ -519,6 +523,26 @@ class AssistantTurnRequest(ContextModel):
     context: AssistantPageContext | None = None
     retry_of: ResourceID | None = None
     answer_to: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
+    timezone: str | None = Field(default=None, max_length=64)
+
+    @field_validator("timezone")
+    @classmethod
+    def known_timezone(cls, value: str | None) -> str | None:
+        """Ignore a zone this server cannot convert instead of refusing the request.
+
+        Args:
+            value: IANA zone name reported by the browser.
+
+        Returns:
+            The zone name, or `None` when it is absent or unknown here.
+        """
+        if value is None:
+            return None
+        try:
+            ZoneInfo(value)
+        except (ValueError, OSError, ZoneInfoNotFoundError):
+            return None
+        return value
 
     @model_validator(mode="after")
     def validate_content(self) -> Self:

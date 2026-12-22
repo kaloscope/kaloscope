@@ -35,6 +35,7 @@ RUN echo "deb http://deb.debian.org/debian trixie non-free non-free-firmware" >>
 # - aria2:                           optional download manager
 # - curl/libnss3-tools:              used by mkcert at runtime
 # - media-types:                     used for MIME type detection
+# - tzdata-legacy:                   time zone names some browsers still report
 # - ffmpeg:                          used for media transcoding
 # - intel-media-va-driver-non-free:  Intel iHD VAAPI runtime with encode shaders (amd64 only)
 # - libvpl2/libmfx-gen1.2:           Intel oneVPL/QSV runtime for newer GPUs (amd64 only)
@@ -48,6 +49,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   curl \
   libnss3-tools \
   media-types \
+  tzdata-legacy \
   ffmpeg \
   && if [ "$(dpkg --print-architecture)" = "amd64" ]; then \
   apt-get install -y --no-install-recommends \

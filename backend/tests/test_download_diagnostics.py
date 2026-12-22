@@ -1,17 +1,22 @@
 """Tests for persisted subscription, transfer and library-index diagnostics."""
 
 import asyncio
+from contextlib import suppress
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from pydantic import ValidationError
 
 from app.core.ai import tools
+from app.core.config import KaloscopeConfig
 from app.core.dl import syncer
 from app.core.dl.driver import DownloadState
 from app.core.exceptions import ForbiddenException, NotFoundException
+from app.core.media import events as media_events
+from app.core.media.common import ContentError
+from app.core.media.watcher import consume_event
 from app.models.download import (
     DownloadPlan,
     DownloadPlanAttempt,
@@ -19,10 +24,13 @@ from app.models.download import (
     OfflineDownloadJob,
 )
 from app.models.media import MediaEvent, MediaItem, MediaLib
+from app.services import media as media_service
 from app.services.download import DownloadPlanService
 from app.services.download_diagnostics import IngestionQuery, diagnose_ingestion
+from app.services.media import MediaItemService
 from app.utils.json import dumps
 from tests.test_assistant_persistence import database
+from tests.test_core_media_events import moment as moment
 from tests.test_download_plan_authoring import fixture_plan
 from tests.test_download_plan_authoring import isolate as isolate
 from tests.test_mcp import application, call
@@ -155,6 +163,186 @@ def test_trace(monkeypatch):
             with pytest.raises(NotFoundException):
                 await diagnose_ingestion(IngestionQuery(plan_id=999), owner)
             assert "diagnose_download_ingestion" not in tools.available_tools(other)
+
+    asyncio.run(run())
+
+
+async def reading_transfer(paths):
+    """Record a finished transfer into a novel library without scanning it.
+
+    Args:
+        paths: Transferred files, each inside its own work directory.
+
+    Returns:
+        The library and the query selecting the finished download.
+    """
+    _, downloader, _ = await fixture_plan()
+    lib = await MediaLib.create(
+        dir=str(paths[0].parents[1]), name="Novels", lib_type="novel", priority=1
+    )
+    task = await DownloadTask.create(
+        dir="/synthetic",
+        name="Novels",
+        downloader=downloader,
+        state="completed",
+        transfer_method="copy",
+        transfer_lib=lib,
+        transfer_targets={path.name: str(path) for path in paths},
+    )
+    return lib, IngestionQuery(task_id=task.id)
+
+
+@pytest.fixture
+def library(monkeypatch, tmp_path):
+    """Isolate library locks and notifications.
+
+    Args:
+        monkeypatch: Fixture restoring replaced functions after the test.
+        tmp_path: Temporary filesystem root.
+
+    Returns:
+        Directory for a temporary novel library.
+    """
+    monkeypatch.setattr(KaloscopeConfig, "get_workspace", lambda _name: str(tmp_path))
+    monkeypatch.setattr(media_events, "notify_media_events", Mock())
+    return tmp_path / "Library"
+
+
+def test_reading_scan(library, moment):
+    paths = [library / "Work" / name for name in ("A.txt", "B.txt")]
+    paths[0].parent.mkdir(parents=True)
+    for path in paths:
+        path.write_bytes(b"Body")
+
+    async def run():
+        async with database() as (owner, _):
+            lib, query = await reading_transfer(paths)
+            for path in paths:
+                await MediaEvent.create(
+                    lib=lib, src_path=str(path), event_type="created"
+                )
+
+            async def outcomes():
+                facts = await diagnose_ingestion(query, owner)
+                assert str(library).encode() not in dumps(facts)
+                return [
+                    (item["state"], item["pending_events"], item["failed_events"])
+                    for item in facts["targets"]
+                ]
+
+            # file events merge into one scan stored under the work directory
+            (scan,) = await media_events.coalesce_reading_events(lib.id)
+            assert scan.src_path == str(paths[0].parent)
+            states = []
+            while scan.payload["state"] != "failed" and len(states) < 20:
+                states.append(scan.payload["state"])
+                assert await outcomes() == [("event_pending", ["reconcile"], [])] * 2
+                moment[0] = max(moment[0] + 2, scan.payload.get("not_before") or 0)
+                with suppress(ContentError):
+                    if await media_events.prepare_reading_event(scan.id):
+                        await consume_event(
+                            await MediaEvent.get(id=scan.id).select_related("lib")
+                        )
+                await scan.refresh_from_db()
+
+            # automatic retries count as waiting until they run out
+            assert scan.payload["state"] == "failed" and "deferred" in states
+            failure = {"event_type": "reconcile", "error_code": "ambiguous_layout"}
+            assert await outcomes() == [("event_failed", [], [failure])] * 2
+
+    asyncio.run(run())
+
+
+def test_failed_index(library):
+    ready, broken = (library / "Work" / name for name in ("1.epub", "2.epub"))
+    other = library / "Work 2" / "3.epub"
+
+    async def run():
+        async with database() as (owner, _):
+            lib, query = await reading_transfer([ready, broken, other])
+            item = await MediaItem.create(
+                lib=lib, dir=lib.dir, path=str(ready), name="1", index_state="ready"
+            )
+            await MediaItem.create(
+                lib=lib,
+                dir=lib.dir,
+                path=str(broken),
+                name="2",
+                index_state="error",
+                index_error="invalid_epub",
+            )
+            await MediaEvent.create(
+                lib=lib,
+                src_path=str(ready.parent),
+                event_type="reconcile",
+                payload={
+                    "targets": [str(ready.parent)],
+                    "state": "failed",
+                    "error_code": "invalid_epub",
+                },
+            )
+            scrape = await MediaEvent.create(
+                lib=lib,
+                src_path=str(ready),
+                event_type="ingest",
+                payload={"bootparams": [{"item_id": item.id}]},
+            )
+
+            queued = (await diagnose_ingestion(query, owner))["targets"]
+            await MediaItemService.finish_ingest(scrape.id, RuntimeError("private"))
+            stopped = (await diagnose_ingestion(query, owner))["targets"]
+
+            assert queued[0]["pending_events"] == ["ingest"]
+            assert not queued[0]["failed_events"]
+            assert not stopped[0]["pending_events"]
+            assert [target["state"] for target in stopped] == [
+                "indexed",
+                "indexed",
+                "no_index_record",
+            ]
+            # the scan stopped on the second file, so the first one is not blamed
+            assert [target["failed_events"] for target in stopped] == [
+                [{"event_type": "ingest", "error_code": "workflow_failed"}],
+                [{"event_type": "reconcile", "error_code": "invalid_epub"}],
+                [],
+            ]
+            assert [target["reading_index_error"] for target in stopped] == [
+                None,
+                "invalid_epub",
+                None,
+            ]
+
+    asyncio.run(run())
+
+
+def test_organize_retry(library, monkeypatch):
+    path = library / "Work" / "1.epub"
+    organize = AsyncMock(side_effect=[OSError("private"), None])
+
+    async def run():
+        async with database() as (owner, _):
+            lib, query = await reading_transfer([path])
+            item = await MediaItem.create(
+                lib=lib, dir=lib.dir, path=str(path), name="1", index_state="ready"
+            )
+            task = await MediaEvent.create(
+                lib=lib,
+                src_path=str(path),
+                event_type="ingest",
+                payload={"bootparams": [], "organize_ids": [item.id]},
+            )
+            monkeypatch.setattr(media_service, "organize_items", organize)
+            with pytest.raises(OSError):
+                await MediaItemService.consume_ingest(task.id)
+            await task.refresh_from_db()
+            assert task.payload["error_code"]
+
+            # the consumer tries again, so the stored error is not final
+            (target,) = (await diagnose_ingestion(query, owner))["targets"]
+            assert target["pending_events"] == ["ingest"]
+            assert not target["failed_events"]
+            assert await MediaItemService.consume_ingest(task.id)
+            assert not await MediaEvent.all().exists()
 
     asyncio.run(run())
 
