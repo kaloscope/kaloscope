@@ -194,7 +194,10 @@ async def call(app, name, arguments=None, *, token="admin"):
     result = payload["result"]
     if not result.get("isError"):
         assert len(result["content"]) == 1
-        assert loads(result["content"][0]["text"]) == result["structuredContent"]
+        text = result["content"][0]["text"]
+        assert loads(text) == result["structuredContent"]
+        # line breaks inside values are escaped, so any here would be indentation
+        assert "\n" not in text
         if name not in app.ctx.output_schemas.get(token, {}):
             listed = response_json(await post(app, "tools/list", token=token))
             app.ctx.output_schemas[token] = {
@@ -393,6 +396,52 @@ def test_catalog():
                     assert schema["$defs"]["AIProtocol"]["enum"] == ["chat_completions"]
 
     asyncio.run(run())
+
+
+def test_catalog_schemas():
+    def references(value):
+        if isinstance(value, dict):
+            if isinstance(value.get("$ref"), str):
+                yield value["$ref"].removeprefix("#/$defs/")
+            value = list(value.values())
+        if isinstance(value, list):
+            for item in value:
+                yield from references(item)
+
+    def constants(value):
+        if isinstance(value, dict):
+            if "const" in value:
+                yield value
+            value = list(value.values())
+        if isinstance(value, list):
+            for item in value:
+                yield from constants(item)
+
+    server = cast(ScopedMCPServer, create_server())
+    size = 0
+    for name in server._grants:
+        tool = server._tool_manager.get_tool(name)
+        assert tool is not None
+        full = tool.fn_metadata.arg_model.model_json_schema()
+        compact = tool.parameters
+        Draft202012Validator.check_schema(compact)
+        assert compact.get("properties", {}).keys() == full["properties"].keys()
+        assert compact.get("required", []) == full.get("required", [])
+        assert set(references(compact)) == set(compact.get("$defs", {}))
+        # some clients treat a constant without a type as text
+        assert all(isinstance(item["const"], str) for item in constants(compact))
+        size += len(
+            dumps(
+                {
+                    "name": name,
+                    "description": tool.description,
+                    "inputSchema": compact,
+                }
+            )
+        )
+
+    # clients load every definition into their model's context
+    assert size <= 67_000
 
 
 def test_http_protocol():
@@ -833,7 +882,7 @@ def test_reads():
             details = await call(app, "get_workflow", {"workflow_id": graph.id})
             node = details["structuredContent"]["draft"]["nodes"][0]["data"]
             assert node["prompt"] == "Summarize"
-            assert node["$schema"]["node_type"] == "ai"
+            assert node["$schema"] == "ai"
             logs = await call(
                 app, "get_workflow_logs", {"workflow_id": graph.id, "limit": 1}
             )
@@ -926,23 +975,32 @@ def test_workflow_results():
                 interval_unit="minutes",
                 bootparams={"values": [None, False, 1.5]},
             )
+            listed = await FlowGraphService.list_graphs(GraphQuery(), user)
+            details = await FlowGraphService.get_details(graph.id, user, expand=False)
+            linked = next(row for row in listed["items"] if row["tmpl"])
+            # clients get template metadata without another copy of the graph
+            for tmpl in (linked["tmpl"], linked["newest_tmpl"]):
+                assert not {"definition", "graphs"} & tmpl.keys()
+            assert details["tmpl"].pop("definition") == definition
+            details |= {"definition": None, "definition_matches_draft": True}
             cases = [
-                (
-                    "list_workflows",
-                    {},
-                    await FlowGraphService.list_graphs(GraphQuery(), user),
-                ),
-                (
-                    "get_workflow",
-                    {"workflow_id": graph.id},
-                    await FlowGraphService.get_details(graph.id, user),
-                ),
+                ("list_workflows", {}, listed),
+                ("get_workflow", {"workflow_id": graph.id}, details),
                 (
                     "get_workflow_logs",
                     {"workflow_id": graph.id},
                     {"runs": await FlowLogService.get_accessible_logs(graph.id, user)},
                 ),
-                ("list_node_types", {}, FlowGraphService.get_node_schemas()),
+                (
+                    "list_node_types",
+                    {},
+                    FlowGraphService.get_node_schemas(include_examples=False),
+                ),
+                (
+                    "list_node_types",
+                    {"include_examples": True},
+                    FlowGraphService.get_node_schemas(),
+                ),
                 ("list_node_types", {"node_type": "missing"}, {}),
                 (
                     "list_workflow_jobs",
@@ -955,6 +1013,120 @@ def test_workflow_results():
                 result = await call(app, name, arguments, token="admin")
                 assert not result.get("isError"), result
                 assert result["structuredContent"] == loads(dumps(expected))
+
+    asyncio.run(run())
+
+
+def test_workflow_documents():
+    async def run():
+        async with application() as app:
+            token = (
+                await MCPAccessTokenService.create(
+                    app.shared_ctx.sessions["admin"].id,
+                    MCPAccessTokenCreate(name="writer"),
+                )
+            )["token"]
+            draft = {
+                "nodes": [
+                    {
+                        "id": "start",
+                        "type": "node",
+                        "position": {"x": 0, "y": 0},
+                        "data": {"$schema": "search_start"},
+                    },
+                    {
+                        "id": "http",
+                        "type": "node",
+                        "position": {"x": 1, "y": 0},
+                        "data": {"$schema": "http", "url": "https://example.test"},
+                    },
+                ],
+                "edges": [
+                    {
+                        "id": "start-http",
+                        "source": "start",
+                        "target": "http",
+                        "sourceHandle": "output",
+                        "targetHandle": "input",
+                    }
+                ],
+            }
+            graph = await FlowGraph.create(
+                name="Sample",
+                category=GraphCategory.INDEXER,
+                state=GraphState.DRAFT,
+                draft=draft,
+            )
+
+            async def read(**arguments):
+                result = await call(
+                    app, "get_workflow", {"workflow_id": graph.id, **arguments}
+                )
+                assert not result.get("isError"), result
+                return result["structuredContent"]
+
+            unpublished = await read()
+            assert unpublished["draft"] == draft
+            assert unpublished["definition"] is None
+            assert unpublished["definition_matches_draft"] is False
+
+            await FlowGraph.filter(id=graph.id).update(definition=draft)
+            published = await read()
+            assert published["draft"] == draft
+            assert published["definition"] is None
+            assert published["definition_matches_draft"] is True
+
+            old = loads(dumps(draft))
+            old["nodes"][1]["data"]["url"] = "https://old.test"
+            old["nodes"].append({"id": "removed", "data": {"$schema": "script"}})
+            await FlowGraph.filter(id=graph.id).update(definition=old)
+            modified = await read()
+            assert (modified["draft"], modified["definition"]) == (draft, old)
+            assert modified["definition_matches_draft"] is False
+
+            start = {"id": "start", "node_type": "search_start"}
+            partial = await read(node_ids=["http"])
+            assert partial["draft"]["nodes"] == [start, draft["nodes"][1]]
+            assert partial["draft"]["edges"] == draft["edges"]
+            assert partial["definition"]["nodes"] == [
+                start,
+                old["nodes"][1],
+                {"id": "removed", "node_type": "script"},
+            ]
+            outline = await read(node_ids=[])
+            assert [node["node_type"] for node in outline["draft"]["nodes"]] == [
+                "search_start",
+                "http",
+            ]
+            assert not any("data" in node for node in outline["draft"]["nodes"])
+            only_published = await read(node_ids=["removed"])
+            assert only_published["definition"]["nodes"][2] == old["nodes"][2]
+
+            missing = await call(
+                app,
+                "get_workflow",
+                {"workflow_id": graph.id, "node_ids": ["http", "unknown"]},
+            )
+            assert missing["isError"]
+            assert "not found" in missing["content"][0]["text"]
+
+            # saving what a partial read returned would erase the omitted fields
+            for name in ("preview_workflow_draft", "save_workflow_draft"):
+                rejected = await call(
+                    app,
+                    name,
+                    {
+                        "workflow_id": graph.id,
+                        "draft": {
+                            **partial["draft"],
+                            "draft_version": partial["draft_version"],
+                        },
+                    },
+                    token=token,
+                )
+                assert rejected["isError"]
+                assert "nodes.0.data" in rejected["content"][0]["text"]
+            assert (await FlowGraph.get(id=graph.id)).draft == draft
 
     asyncio.run(run())
 

@@ -18,9 +18,11 @@ from mcp.types import (
     InputRequiredResult,
     ListToolsResult,
     PaginatedRequestParams,
+    TextContent,
     ToolAnnotations,
 )
 from pydantic import BaseModel, Field, StringConstraints
+from pydantic_core import to_json
 from sanic import HTTPResponse, Request, Sanic, raw
 from starlette.requests import Request as ASGIRequest
 
@@ -32,7 +34,9 @@ from app.core.ai.queries import (
     season_audit,
     season_coverage,
     trial_run,
+    workflow_documents,
 )
+from app.core.ai.tools import compact_parameters
 from app.core.constants import MCP_PATH
 from app.core.dl.access import DOWNLOAD_GRANTS
 from app.core.exceptions import (
@@ -351,7 +355,9 @@ class ScopedMCPServer(MCPServer):
         meta: dict[str, Any] | None = None,
         structured_output: bool | None = None,
     ) -> None:
-        """Register a unique tool and advertise only its declared arguments.
+        """Register a unique tool and advertise a compact schema of its arguments.
+
+        Calls are still validated against the complete argument model.
 
         Args:
             fn: Callable to register as a tool.
@@ -384,6 +390,7 @@ class ScopedMCPServer(MCPServer):
         )
         tool = self._tool_manager.get_tool(tool_name)
         assert tool is not None
+        tool.parameters = compact_parameters(tool.parameters)
         tool.parameters["additionalProperties"] = False
 
     def remove_tool(self, name: str) -> None:
@@ -532,7 +539,7 @@ class ScopedMCPServer(MCPServer):
             context: Request context; `None` uses the SDK's default context.
 
         Returns:
-            Validated SDK tool result.
+            Validated SDK tool result whose text copy carries no indentation.
 
         Raises:
             ToolError: If the tool is unavailable, access is denied or an
@@ -557,7 +564,12 @@ class ScopedMCPServer(MCPServer):
                 "Remove extra arguments. Allowed top-level fields: "
                 + (", ".join(fields) or "none")
             )
-        return await super().call_tool(name, arguments, context)
+        result = await super().call_tool(name, arguments, context)
+        if isinstance(result, CallToolResult) and result.structured_content is not None:
+            # the SDK indents this copy, which many clients pass to their model
+            text = to_json(result.structured_content).decode()
+            result.content = [TextContent(type="text", text=text)]
+        return result
 
 
 def _principal(request: ASGIRequest | None) -> MCPUserInfo | None:
@@ -1437,7 +1449,8 @@ def create_server() -> MCPServer:
         access="read",
         description=(
             "Read a workflow's metadata, `draft_version`, draft, and published "
-            "definition with expanded node schemas."
+            "definition. For large workflows, read the outline with `node_ids=[]`, "
+            "then only the nodes you need."
         ),
     )
     async def get_workflow(
@@ -1446,21 +1459,31 @@ def create_server() -> MCPServer:
             _ResourceID,
             Field(description="Accessible workflow `id` returned by `list_workflows`."),
         ],
+        node_ids: Annotated[
+            list[str] | None,
+            Field(
+                max_length=500,
+                description="Node IDs to return in full; other nodes list only their "
+                "ID and type. Null returns all nodes in full. Never save a partial "
+                "graph.",
+            ),
+        ] = None,
     ) -> WorkflowDetails:
         """Read a workflow's metadata, draft, and published definition.
 
         Args:
             ctx: Authenticated HTTP request context, supplied by the server.
             workflow_id: Accessible workflow ID returned by `list_workflows`.
+            node_ids: Nodes to return in full; `None` returns every node.
 
         Returns:
             Workflow metadata, saved draft, published definition, and log summaries.
 
         Raises:
-            ToolError: If access is denied or the workflow is missing.
+            ToolError: If access is denied, or the workflow or a node is missing.
         """
         return WorkflowDetails.model_validate(
-            await _read(FlowGraphService.get_details(workflow_id, _user(ctx)))
+            await _read(workflow_documents(workflow_id, _user(ctx), node_ids))
         )
 
     @server.tool(
@@ -1571,8 +1594,8 @@ def create_server() -> MCPServer:
     @server.tool(
         access="read",
         description=(
-            "Read registered workflow node schemas, fields, handles, and optional "
-            "JSONC examples grouped by palette group."
+            "Read registered workflow node schemas, fields, and handles grouped by "
+            "palette group. Select one `node_type` to include its JSONC examples."
         ),
     )
     async def list_node_types(
@@ -1592,12 +1615,12 @@ def create_server() -> MCPServer:
             ),
         ] = None,
         include_examples: Annotated[
-            bool,
+            bool | None,
             Field(
-                description="Include read-only examples; false keeps "
-                "editable fields/handles."
+                description="Include read-only examples beside editable "
+                "fields/handles; null includes them only for a selected `node_type`."
             ),
-        ] = True,
+        ] = None,
     ) -> NodeTypesResult:
         """Read node purpose, fields, handles and complete English examples.
 
@@ -1605,12 +1628,15 @@ def create_server() -> MCPServer:
             ctx: Authenticated HTTP request context, supplied by the server.
             category: Filter nodes usable in this category; `None` includes all nodes.
             node_type: Exact node type, such as `ai`; `None` includes every type.
-            include_examples: Include full read-only examples by default.
+            include_examples: Whether to include full read-only examples; `None`
+                includes them only for a single node type.
 
         Returns:
             Node schemas keyed by designer palette group, or `{}` when unmatched.
         """
         _user(ctx)
+        if include_examples is None:
+            include_examples = node_type is not None
         return NodeTypesResult.model_validate(
             loads(
                 dumps(
