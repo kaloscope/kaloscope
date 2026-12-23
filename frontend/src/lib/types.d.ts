@@ -1201,6 +1201,11 @@ export type FlowTemplate = {
 };
 
 /**
+ * Template metadata attached to a workflow, without the template's graph.
+ */
+export type FlowTemplateSummary = Omit<FlowTemplate, 'definition' | 'graphs'>;
+
+/**
  * A graph that defines an executable workflow.
  */
 export type FlowGraph = {
@@ -1224,8 +1229,8 @@ export type FlowGraph = {
   average_time: number | null;
   last_exec: string | null;
   node_types: string[];
-  tmpl: FlowTemplate | null;
-  newest_tmpl: FlowTemplate | null;
+  tmpl: FlowTemplateSummary | null;
+  newest_tmpl: FlowTemplateSummary | null;
   only_preview: boolean;
 };
 
