@@ -515,6 +515,12 @@ class GraphBasics(BaseModel, RequestFilesMixin):
     category: GraphCategory | None = None
 
 
+class GraphUpgrade(BaseModel):
+    """Select the replacement template; other template fields are ignored."""
+
+    id: PositiveInt
+
+
 class GraphPosition(BaseModel):
     """Require finite canvas coordinates."""
 

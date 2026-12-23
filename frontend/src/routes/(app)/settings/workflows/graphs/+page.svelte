@@ -86,7 +86,7 @@
   import { _, dateTime, milliseconds } from '$lib/i18n';
   import { icons } from '$lib/icons';
   import { token, user } from '$lib/stores.svelte';
-  import type { FlowTemplate, Page, Resp } from '$lib/types';
+  import type { Page, Resp } from '$lib/types';
   import { downloadBlob } from '$lib/utils/browser';
   import { onMount, tick, untrack } from 'svelte';
 
@@ -279,12 +279,12 @@
    * Upgrade a flow graph by ID.
    *
    * @param id - Flow graph ID.
-   * @param tmpl - Newest template to reference.
+   * @param tmplId - ID of the newest template to reference.
    */
-  function upgrade(id: number, tmpl: FlowTemplate) {
+  function upgrade(id: number, tmplId: number) {
     mutateGraph(id, (signal) =>
       api
-        .post(`flow/graph/${id}/upgrade`, { json: tmpl, signal })
+        .post(`flow/graph/${id}/upgrade`, { json: { id: tmplId }, signal })
         .json<Resp<FlowGraph>>()
         .then(({ data }) => {
           alert({ level: 'success', message: 'upgrade_success' });
@@ -518,7 +518,7 @@
                 icon: icons.arrowBigUp,
                 title: `${$_('action.upgrade', $_('entity.graph'))} [${graph.name}]`,
                 message: $_('flow.tmpl.confirm_upgrade'),
-                onconfirm: () => upgrade(graph.id, graph.newest_tmpl!)
+                onconfirm: () => upgrade(graph.id, graph.newest_tmpl!.id)
               });
             }}
           >

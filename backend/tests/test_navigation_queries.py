@@ -100,7 +100,7 @@ def test_list_queries(caplog, size):
     asyncio.run(run())
 
 
-def test_workflow_page():
+def test_workflow_page(caplog):
     async def run():
         async with memory_db():
             repo = await FlowRepository.create(repo_name="repo", repo_url="example")
@@ -144,9 +144,10 @@ def test_workflow_page():
             await FlowLog.create(graph=old, started_at=start, node_id="failed")
             await FlowLog.create(graph=old, started_at=last)
 
-            first = await FlowGraphService.list_graphs(
-                GraphQuery(ordering="name", page_size=1), ADMIN
-            )
+            with select_queries(caplog) as reads:
+                first = await FlowGraphService.list_graphs(
+                    GraphQuery(ordering="name", page_size=1), ADMIN
+                )
             second = await FlowGraphService.list_graphs(
                 GraphQuery(ordering="name", page_size=1, page_num=2), ADMIN
             )
@@ -159,8 +160,13 @@ def test_workflow_page():
             assert item["node_types"] == ["search_start"]
             assert item["downloadable_search"]
             assert not {"draft", "definition", "logs"}.intersection(item)
-            assert item["tmpl"]["id"] == versions[0].id
-            assert item["newest_tmpl"] == await FlowTemplateService.dump(versions[1])
+            for key, version in zip(("tmpl", "newest_tmpl"), versions, strict=True):
+                assert item[key] == await FlowTemplateService.dump(
+                    version, exclude=("definition", "graphs")
+                )
+            template_reads = [sql for sql in reads if 'FROM "flow_template"' in sql]
+            assert len(template_reads) == 2
+            assert not any('"definition"' in sql for sql in template_reads)
             item = second["items"][0]
             assert item["id"] == current.id and item["newest_tmpl"] is None
             assert all(

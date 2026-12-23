@@ -266,16 +266,16 @@ class FlowTemplateService(BaseService[FlowTemplate], model=FlowTemplate):
 
     @classmethod
     def with_updates(cls) -> QuerySet[FlowTemplate]:
-        """Load referenced templates with their repository and available update ID.
+        """Load template metadata with its repository and available update ID.
 
         Returns:
-            Templates annotated with the highest revision marked newest for the
-            same repository and path, excluding the referenced revision itself.
+            Partial templates without `definition`, annotated with the highest
+            revision marked newest for the same repository and path, excluding
+            the template itself.
         """
+        columns = FlowTemplate._meta.db_fields - {"definition"}
         return (
-            FlowTemplate.all()
-            .select_related("repo")
-            .annotate(
+            FlowTemplate.annotate(
                 update_id=RawSQL(
                     """(SELECT candidate.id FROM flow_template AS candidate
                     WHERE candidate.repo_id = flow_template.repo_id
@@ -284,6 +284,9 @@ class FlowTemplateService(BaseService[FlowTemplate], model=FlowTemplate):
                     ORDER BY candidate.revision DESC LIMIT 1)"""
                 )
             )
+            .only(*sorted(columns), "update_id")
+            # `only` drops joined relations, so load the repository separately
+            .prefetch_related("repo")
         )
 
 
@@ -359,6 +362,7 @@ class FlowGraphService(BaseService[FlowGraph], model=FlowGraph):
 
         Returns:
             Workflow metadata, execution statistics and available template updates.
+            Templates carry neither their `definition` nor the workflows using them.
         """
         queries = []
         if query.name:
@@ -392,10 +396,13 @@ class FlowGraphService(BaseService[FlowGraph], model=FlowGraph):
             updates = {
                 tmpl["id"]: tmpl
                 for tmpl in await FlowTemplateService.dump_list(
-                    FlowTemplate.filter(id__in=update_ids)
+                    FlowTemplateService.with_updates().filter(id__in=update_ids),
+                    exclude=("definition", "graphs"),
                 )
             }
-        model = FlowGraph.pydantic(exclude=("draft", "definition", "logs"))
+        model = FlowGraph.pydantic(
+            exclude=("draft", "definition", "logs", "tmpl.definition")
+        )
         items = []
         for graph in page.items:
             item = model.model_validate(graph).model_dump()
@@ -1008,30 +1015,36 @@ class FlowGraphService(BaseService[FlowGraph], model=FlowGraph):
 
     @classmethod
     @atomic()
-    async def upgrade_graph(cls, id: int, tmpl: dict) -> FlowGraph:
+    async def upgrade_graph(cls, id: int, tmpl_id: int) -> FlowGraph:
         """Upgrade the flow graph by referencing a new template.
 
         Args:
             id: Flow graph ID.
-            tmpl: Serialized template dict to reference.
+            tmpl_id: Stored template that supplies the new draft.
 
         Returns:
-            Upgraded flow graph instance.
+            Upgraded flow graph instance; an editable graph is returned unchanged.
+
+        Raises:
+            NotFoundException: If the template does not exist.
         """
         graph = await FlowGraph.get(id=id)
         # check if the graph is editable
         if graph.editable:
             return graph
+        tmpl = await FlowTemplate.get_or_none(id=tmpl_id)
+        if not tmpl:
+            raise NotFoundException
         # retract the graph first
         await cls.retract_graph(id)
         # refresh the version changed by retraction before applying the template
         await graph.refresh_from_db()
         return await cls._write_draft(
             graph,
-            tmpl["definition"],
-            tmpl_id=tmpl["id"],
-            category=tmpl["category"],
-            revision=tmpl["revision"],
+            tmpl.definition,
+            tmpl_id=tmpl.id,
+            category=tmpl.category,
+            revision=tmpl.revision,
             state=GraphState.DRAFT,
         )
 

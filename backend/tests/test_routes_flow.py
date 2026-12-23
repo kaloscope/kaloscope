@@ -718,6 +718,84 @@ def test_template_access():
     asyncio.run(run())
 
 
+def test_template_upgrade():
+    async def run():
+        async with memory_db():
+            reader = await User.create(
+                username="reader", password="unused", role=UserRole.USER
+            )
+            admin = await User.create(
+                username="admin", password="unused", role=UserRole.ADMIN
+            )
+            repo = await FlowRepository.create(
+                repo_name="example/flows", repo_url="https://example.test/flows.git"
+            )
+            current, newest = [
+                await FlowTemplate.create(
+                    repo=repo,
+                    path="search.json",
+                    name="Search",
+                    category=GraphCategory.INDEXER,
+                    revision=revision,
+                    definition={"nodes": [], "edges": [], "revision": revision},
+                    newest=revision == 2,
+                )
+                for revision in (1, 2)
+            ]
+            graph, private = [
+                await FlowGraph.create(
+                    tmpl=tmpl,
+                    name=name,
+                    category=GraphCategory.INDEXER,
+                    revision=tmpl.revision,
+                    draft=tmpl.definition,
+                    definition=tmpl.definition,
+                    state=GraphState.PUBLISHED,
+                    editable=False,
+                )
+                for tmpl, name in ((current, "Allowed"), (newest, "Private"))
+            ]
+            await UserPermission.create(
+                user=reader, rel_type=PermType.INDEXER, rel_id=graph.id
+            )
+
+            listed = await call_route(routes.list_graphs, request(reader))
+            assert private.name not in listed.body.decode()
+            [item] = response_json(listed)["items"]
+            update = item["newest_tmpl"]
+            assert update["id"] == newest.id
+            path = f"/_api/flow/graph/{graph.id}/upgrade"
+
+            with pytest.raises(ForbiddenException) as exc_info:
+                await call_route(
+                    routes.upgrade_graph, request(reader, path, update), id=graph.id
+                )
+            assert exc_info.value.status_code == 403
+            with pytest.raises(NotFoundException):
+                await call_route(
+                    routes.upgrade_graph, request(admin, path, {"id": 999}), id=graph.id
+                )
+            await graph.refresh_from_db()
+            assert (graph.tmpl_id, graph.state) == (current.id, GraphState.PUBLISHED)
+
+            # older clients send the whole template, whose contents are not trusted
+            stale = {**update, "definition": {}, "revision": 9}
+            for body in ({"id": update["id"]}, stale):
+                await FlowGraph.filter(id=graph.id).update(
+                    tmpl_id=current.id, revision=1, draft=current.definition
+                )
+                await call_route(
+                    routes.upgrade_graph, request(admin, path, body), id=graph.id
+                )
+                await graph.refresh_from_db()
+                assert (graph.tmpl_id, graph.revision) == (newest.id, 2)
+                assert graph.draft == newest.definition
+                assert graph.definition == current.definition
+                assert graph.state == GraphState.DRAFT
+
+    asyncio.run(run())
+
+
 def test_graph_transfer():
     async def run():
         async with memory_db():

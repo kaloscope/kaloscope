@@ -28,6 +28,7 @@ from app.models.flow import (
     GraphImport,
     GraphQuery,
     GraphState,
+    GraphUpgrade,
     GraphWrite,
     IndexerResource,
     JobQuery,
@@ -322,17 +323,19 @@ async def validate_graph(
 
 @flow.post("/graph/<id:int>/upgrade")
 @authorize(role=UserRole.ADMIN)
-async def upgrade_graph(request: Request, id: int) -> HTTPResponse:
+@validate(json=GraphUpgrade)
+async def upgrade_graph(_, id: int, body: GraphUpgrade) -> HTTPResponse:
     """Upgrade the flow graph.
 
     Args:
-        request: Incoming request with session and application context.
+        _: Unused request.
         id: Graph ID.
+        body: Template to upgrade to.
 
     Returns:
         Response containing the requested data.
     """
-    graph = await FlowGraphService.upgrade_graph(id, request.json)
+    graph = await FlowGraphService.upgrade_graph(id, body.id)
     return json(await FlowGraphService.dump(graph))
 
 
