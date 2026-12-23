@@ -499,12 +499,16 @@ class FlowGraphService(BaseService[FlowGraph], model=FlowGraph):
         return {START_KEY: entry, **kept}
 
     @classmethod
-    async def get_details(cls, id: int, user: UserInfo) -> dict[str, Any]:
-        """Read a workflow and expand its saved node schemas.
+    async def get_details(
+        cls, id: int, user: UserInfo, *, expand: bool = True
+    ) -> dict[str, Any]:
+        """Read a workflow with its draft and published definition.
 
         Args:
             id: Graph ID to read.
             user: Authenticated user with permissions loaded by `authorize`.
+            expand: Whether to replace each saved node type with its full schema,
+                as the designer needs. `False` keeps the saved type references.
 
         Returns:
             Workflow metadata, draft, and published definition.
@@ -514,9 +518,9 @@ class FlowGraphService(BaseService[FlowGraph], model=FlowGraph):
             ForbiddenException: If the user cannot access the workflow.
         """
         graph = await cls.get_accessible(id, user)
-        if isinstance(graph.draft, dict):
+        if expand and isinstance(graph.draft, dict):
             graph.draft = Node.decompress(graph.draft)
-        if isinstance(graph.definition, dict):
+        if expand and isinstance(graph.definition, dict):
             graph.definition = Node.decompress(graph.definition)
         return await cls.dump(graph)
 

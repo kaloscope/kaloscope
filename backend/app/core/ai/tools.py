@@ -1175,6 +1175,27 @@ def compact_schema(value: Any, definitions: dict | None = None) -> Any:
     return value
 
 
+def compact_parameters(schema: dict) -> dict:
+    """Shorten the argument schema advertised for an assistant or MCP tool.
+
+    Args:
+        schema: Object schema generated for the tool's arguments.
+
+    Returns:
+        A new equivalent schema with small or singly used definitions inlined.
+    """
+    parameters = compact_schema(schema)
+    parameters.pop("description", None)
+    encoded = dumps(parameters)
+    definitions = {
+        name: value
+        for name, value in parameters.get("$defs", {}).items()
+        if value.get("type") in {"string", "integer", "number", "boolean"}
+        or encoded.count(dumps(f"#/$defs/{name}")) == 1
+    }
+    return compact_schema(parameters, definitions)
+
+
 @cache
 def _parameter_schema(arguments: type[BaseModel]) -> bytes:
     """Cache only the immutable schema for a registered argument model.
@@ -1185,16 +1206,7 @@ def _parameter_schema(arguments: type[BaseModel]) -> bytes:
     Returns:
         Compact JSON bytes to decode before applying turn-specific changes.
     """
-    parameters = compact_schema(arguments.model_json_schema())
-    parameters.pop("description", None)
-    encoded = dumps(parameters)
-    definitions = {
-        name: value
-        for name, value in parameters.get("$defs", {}).items()
-        if value.get("type") in {"string", "integer", "number", "boolean"}
-        or encoded.count(dumps(f"#/$defs/{name}")) == 1
-    }
-    return dumps(compact_schema(parameters, definitions))
+    return dumps(compact_parameters(arguments.model_json_schema()))
 
 
 def tool_schemas(

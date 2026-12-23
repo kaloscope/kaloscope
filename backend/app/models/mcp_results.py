@@ -9,6 +9,7 @@ from pydantic import (
     PositiveInt,
     RootModel,
     SerializerFunctionWrapHandler,
+    field_validator,
     model_serializer,
 )
 
@@ -408,8 +409,8 @@ class WorkflowResult(RecordResult):
         "are checked separately."
     )
     tmpl: dict[str, JSONType] | None = Field(
-        description="Linked workflow template and repository metadata; null when "
-        "unlinked."
+        description="Linked workflow template and repository metadata, without the "
+        "template's graph; null when unlinked."
     )
     newest_tmpl: dict[str, JSONType] | None = Field(
         default=None,
@@ -437,21 +438,42 @@ class WorkflowResult(RecordResult):
         "only; false when that setting is absent."
     )
 
+    @field_validator("tmpl", "newest_tmpl")
+    @classmethod
+    def template_metadata(cls, value: dict | None) -> dict | None:
+        """Leave out template graphs, which would repeat for every listed workflow.
+
+        Args:
+            value: Template with its repository metadata, if any.
+
+        Returns:
+            The template without its graph definition.
+        """
+        if value is None:
+            return None
+        return {key: item for key, item in value.items() if key != "definition"}
+
 
 class WorkflowDetails(WorkflowResult):
-    """Include saved definitions with their existing expanded node schemas."""
+    """Include saved graphs whose nodes reference their registered types."""
 
     draft_version: int = Field(
         description="Current draft version required for previews and writes."
     )
 
     draft: dict[str, JSONType] | None = Field(
-        description="Saved editor draft with nodes, edges, and expanded node schemas; "
-        "may differ from the published definition. Null when no draft is saved."
+        description="Saved editor draft with nodes and edges; `data.$schema` is the "
+        "node type to look up with `list_node_types`. Null when no draft is saved. "
+        "With `node_ids`, other nodes carry only `id` and `node_type`."
     )
     definition: dict[str, JSONType] | None = Field(
-        description="Published graph used for execution, with expanded node schemas; "
-        "null when no published definition exists."
+        description="Published graph used for execution, in the same form as `draft`. "
+        "Null when it is identical to `draft` (see `definition_matches_draft`) or "
+        "nothing is published."
+    )
+    definition_matches_draft: bool = Field(
+        description="Whether a published graph exists and is identical to `draft`, "
+        "which is then returned only once."
     )
     logs: list[dict[str, JSONType]] = Field(
         description="Retained execution summaries; use `get_workflow_logs` for "

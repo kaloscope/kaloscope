@@ -231,6 +231,51 @@ async def workflow_details(
     return result
 
 
+async def workflow_documents(
+    workflow_id: int, user: UserInfo, node_ids: list[str] | None = None
+) -> dict:
+    """Read a workflow's graphs without repeating schemas or identical copies.
+
+    Args:
+        workflow_id: Workflow to read.
+        user: Account with current resource permissions.
+        node_ids: Nodes to return in full. `None` returns every node, and an
+            empty list returns the outline only.
+
+    Returns:
+        Metadata, draft, and published definition with node type references.
+        `definition` is null when `definition_matches_draft` is true. Nodes that
+        were not selected carry only `id` and `node_type`; without `data`, a
+        partial graph is rejected if it is sent back as a draft.
+
+    Raises:
+        NotFoundException: If the workflow or a selected node does not exist.
+    """
+    result = await FlowGraphService.get_details(workflow_id, user, expand=False)
+    definition = result["definition"]
+    matches = definition is not None and definition == result["draft"]
+    result["definition_matches_draft"] = matches
+    if matches:
+        result["definition"] = None
+
+    if node_ids is not None:
+        selected = set(node_ids)
+        found = set()
+        for key in ("draft", "definition"):
+            if (document := result[key]) is None:
+                continue
+            found.update(node["id"] for node in document["nodes"])
+            document["nodes"] = [
+                node
+                if node["id"] in selected
+                else {"id": node["id"], "node_type": node["data"]["$schema"]}
+                for node in document["nodes"]
+            ]
+        if not selected <= found:
+            raise NotFoundException
+    return result
+
+
 async def workflow_logs(workflow_id: int, limit: int, user: UserInfo) -> dict:
     """Summarize retained executions while preserving errors and exact output counts.
 
