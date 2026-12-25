@@ -126,7 +126,14 @@ async def task_evidence(task: DownloadTask, page: int = 1) -> dict:
     if not task.plan_attempt_id:
         missing.append("source_plan_attempt")
     if task.last_transfer_failed:
-        missing.append("transfer_failure_reason")
+        # failures recorded before reasons were stored have none
+        if task.transfer_error:
+            result["transfer_error"] = {
+                **task.transfer_error,
+                "retried_automatically": pending,
+            }
+        else:
+            missing.append("transfer_failure_reason")
     if (
         task.transfer_lib_id
         and task.transfer_method
@@ -224,6 +231,7 @@ async def diagnose_ingestion(query: IngestionQuery, user: UserInfo) -> dict:
             "transfer_method",
             "transfer_pending",
             "last_transfer_failed",
+            "transfer_error",
             "transfer_targets",
         )
         if not task:

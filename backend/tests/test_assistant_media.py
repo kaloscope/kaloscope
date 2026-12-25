@@ -620,6 +620,36 @@ def test_season_bounds(tmp_path, season, total, offset, count, missing, followin
     asyncio.run(run())
 
 
+def test_known_season(tmp_path):
+    async def run():
+        async with media(tmp_path) as data:
+            item = {"item_id": data.show.id}
+            known = {**item, "season": 1, "episode_count": 15}
+            page = await call("get_media_item", known)
+            limited = await call("get_media_item", {**known, "limit": 1})
+            plain = await call("get_media_item", {**item, "season": 1})
+            movie = await call("get_media_item", {**known, "item_id": data.arrival.id})
+            refused = await call("get_media_item", known, user=data.reader)
+
+            assert page["ok"] and page["data"]["missing"] == [13, 14, 15]
+            assert page["data"]["library_id"] == data.show.lib_id
+            assert limited["data"]["missing"] == [13]
+            assert limited["data"]["next_offset"] == 1
+            assert plain["data"]["section"] == "children"
+            assert not movie["ok"] and not refused["ok"]
+            for fields in (
+                {"episode_count": 15},
+                {"season": 0, "episode_count": 15},
+                {"season": 1, "episode_count": 0},
+                {"season": 1, "episode_count": True},
+                {"season": 1, "episode_count": 15, "section": "metadata"},
+            ):
+                result = await call("get_media_item", {**item, **fields})
+                assert result["error"]["code"] == ErrorCode.BAD_REQUEST
+
+    asyncio.run(run())
+
+
 def test_sparse_episodes():
     numbers = [n for n in range(1, 50, 2) for _ in range(2)] + [10**9]
 

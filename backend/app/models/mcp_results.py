@@ -132,6 +132,11 @@ class IngestionDiagnosis(Result):
     tasks: list[dict[str, JSONType]] | None = None
     attempts: list[dict[str, JSONType]] | None = None
     targets: list[dict[str, JSONType]] | None = None
+    transfer_error: dict[str, JSONType] | None = Field(
+        default=None,
+        description="Why the last transfer failed, with file names, and whether it "
+        "is retried automatically.",
+    )
     next_page: int | None = None
 
 

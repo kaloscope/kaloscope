@@ -38,6 +38,7 @@ from app.core.dl.openlist.puller import (
     transfer_local_file,
 )
 from app.core.dl.rpc import RpcClient, RpcDriver
+from app.core.dl.transfer_failures import TransferFailures
 from app.core.flow.engine import FlowEngine
 from app.core.media.coordination import library_lock
 from app.core.notifications import Notifications, NotificationTemplate
@@ -54,6 +55,7 @@ from app.models.download import (
     DownloadTask,
     OfflineDownloadErrorKind,
     OfflineDownloadJob,
+    TransferErrorKind,
     TransferMethod,
 )
 from app.models.flow import GraphState
@@ -1180,7 +1182,8 @@ async def transfer_files(
     """Transfer files and persist their current library destinations.
 
     Recover organization and recheck the task's library association under the lock.
-    Save each destination before cleaning up its transfer markers.
+    Save each destination before cleaning up its transfer markers. Record why an
+    incomplete transfer failed, and clear the reasons once every file is available.
 
     Args:
         task: Download task.
@@ -1205,22 +1208,29 @@ async def transfer_files(
     if not lib:
         return True
 
+    failures = TransferFailures(task, lib)
     try:
-        complete = await _transfer_to_library(task, files, lib, job_id)
-    except Exception:
+        await _transfer_to_library(task, files, lib, job_id, failures)
+    except Exception as error:
+        failures.add_exception(error)
         await DownloadTask.filter(id=task.id, transfer_lib_id=lib.id).update(
-            last_transfer_failed=True
+            last_transfer_failed=True, transfer_error=failures.dump()
         )
         raise
+    transfer_error = failures.dump()
     await DownloadTask.filter(id=task.id, transfer_lib_id=lib.id).update(
-        last_transfer_failed=not complete
+        last_transfer_failed=transfer_error is not None, transfer_error=transfer_error
     )
-    return complete
+    return transfer_error is None
 
 
 async def _transfer_to_library(
-    task: DownloadTask, files: list[str], lib: MediaLib, job_id: str | None
-) -> bool:
+    task: DownloadTask,
+    files: list[str],
+    lib: MediaLib,
+    job_id: str | None,
+    failures: TransferFailures,
+):
     """Publish files and record destinations under the library lock.
 
     Args:
@@ -1228,9 +1238,7 @@ async def _transfer_to_library(
         files: Download-relative input paths.
         lib: Target library.
         job_id: Offline job identifier when available.
-
-    Returns:
-        Whether every requested file was transferred.
+        failures: Receives a reason for every file that was not transferred.
     """
     src_dir = Path(task.dir)
     dst_dir = Path(lib.dir).absolute()
@@ -1240,7 +1248,7 @@ async def _transfer_to_library(
     async with library_lock(lib.dir):
         # recheck the library association after waiting for its lock
         if not await DownloadTask.filter(id=task.id, transfer_lib_id=lib.id).exists():
-            return True
+            return
         from app.core.media.organizer import recover_organizing
 
         await recover_organizing(lib)
@@ -1249,15 +1257,18 @@ async def _transfer_to_library(
         targets = dict(task.transfer_targets or {})
         pending = [name for name in files if not targets.get(name)]
         proposed = {}
+        rule_error: tuple[TransferErrorKind, str | None] | None = None
         try:
             names, applied = transfer_names(task.sub_pattern, task.sub_repl, pending)
             if not task.sub_pattern or applied:
                 proposed = dict(zip(pending, names, strict=True))
             elif pending:
                 logger.warning("Duplicate transfer destinations for task %s", task.id)
+                rule_error = TransferErrorKind.DUPLICATE_NAMES, None
         except Exception as error:
             # recorded targets must still recover when the current rule is invalid
             logger.warning("Invalid transfer rule for task %s: %s", task.id, error)
+            rule_error = TransferErrorKind.INVALID_RENAME_RULE, str(error)[:200]
         destinations = [
             transfer_target(
                 dst_dir,
@@ -1286,7 +1297,15 @@ async def _transfer_to_library(
                 logger.warning(
                     "Skipping transfer for task %s: %s", task.id, issues[index]
                 )
+                # without a usable rule there is no destination to judge
+                kind, detail = (
+                    rule_error
+                    if rule_error and not targets.get(name)
+                    else (TransferErrorKind.INVALID_DESTINATION, issues[index])
+                )
+                failures.add(kind, detail, file=name)
                 continue
+            failures.file = name
             published = False
             cancelled = False
             try:
@@ -1347,9 +1366,17 @@ async def _transfer_to_library(
                 raise
             if cancelled:
                 raise asyncio.CancelledError
-        return not blocked and all(
-            targets.get(name) and Path(targets[name]).is_file() for name in files
-        )
+        failures.file = None
+        for index, (name, dst) in enumerate(zip(files, destinations, strict=True)):
+            if index in blocked or (
+                targets.get(name) and Path(targets[name]).is_file()
+            ):
+                continue
+            # a broken library link is not a conflict; its download is gone
+            if dst.exists():
+                failures.add(TransferErrorKind.DESTINATION_EXISTS, file=name)
+            else:
+                failures.add_missing(name)
 
 
 def runnable_plan(plan_id: int) -> QuerySet[DownloadPlan]:

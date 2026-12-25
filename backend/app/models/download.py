@@ -123,6 +123,39 @@ class OfflineDownloadErrorKind(StrEnum):
     CLEANUP_FAILED = auto()
 
 
+class TransferErrorKind(StrEnum):
+    """Classify why a completed download is not in its media library.
+
+    `source_missing`: Neither the downloaded file nor its library copy exists.
+    `destination_exists`: Another file or folder already uses the destination.
+    `invalid_rename_rule`: The task's rename rule cannot be applied.
+    `duplicate_names`: The rename rule gives several files the same name.
+    `invalid_destination`: The library cannot accept or index the destination.
+    `no_space`: The target disk or quota is full.
+    `permission_denied`: The service may not read the source or write the target.
+    `read_only`: The target file system is mounted read-only.
+    `name_too_long`: The target file system rejects the length of the name.
+    `link_refused`: The file system or system policy does not allow this link.
+    `organize_pending`: An unfinished organization of the library must end first.
+    `io_error`: Another file system error, named by its `errno` symbol.
+    `internal_error`: An unexpected error; the service log has the details.
+    """
+
+    SOURCE_MISSING = auto()
+    DESTINATION_EXISTS = auto()
+    INVALID_RENAME_RULE = auto()
+    DUPLICATE_NAMES = auto()
+    INVALID_DESTINATION = auto()
+    NO_SPACE = auto()
+    PERMISSION_DENIED = auto()
+    READ_ONLY = auto()
+    NAME_TOO_LONG = auto()
+    LINK_REFUSED = auto()
+    ORGANIZE_PENDING = auto()
+    IO_ERROR = auto()
+    INTERNAL_ERROR = auto()
+
+
 # -------------------- ORM Models --------------------
 class Downloader(TortoiseModel):
     preset = CharField(max_length=16, null=True)
@@ -461,6 +494,8 @@ class DownloadTask(TortoiseModel):
     transfer_targets = JSONField[dict[str, str] | None](null=True)
     transfer_pending = BooleanField(default=False, db_default=False)
     last_transfer_failed = BooleanField(null=True)
+    # reasons for `last_transfer_failed`; null after success and for older failures
+    transfer_error = JSONField[dict[str, Any] | None](null=True)
     plan_attempt_id = IntField(null=True, db_index=True)
     # durable identity of a confirmed one-time request; other tasks keep null
     creation_key = CharField(max_length=64, unique=True, null=True)
@@ -512,6 +547,7 @@ class DownloadTask(TortoiseModel):
             "transfer_targets",
             "transfer_pending",
             "last_transfer_failed",
+            "transfer_error",
             "plan_attempt_id",
             "creation_key",
             "creation_receipt",

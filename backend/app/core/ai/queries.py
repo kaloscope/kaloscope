@@ -969,6 +969,7 @@ async def media_item_details(
     user: UserInfo,
     *,
     season: int | None = None,
+    episode_count: int | None = None,
 ) -> dict:
     """Read an accessible item as a compact summary or one bounded detail page.
 
@@ -980,6 +981,8 @@ async def media_item_details(
         limit: Maximum returned items or characters.
         user: Account whose library permissions apply.
         season: Filter child pages by season, including `0` for specials.
+        episode_count: Known length of `season`, which returns a page of its missing
+            numbers instead of child records.
 
     Returns:
         Item facts with metadata state, a bounded metadata preview and child sample,
@@ -989,7 +992,13 @@ async def media_item_details(
     Raises:
         NotFoundException: If the item, its visible parent, or the field is missing.
         ForbiddenException: If the item's library is not accessible.
+        BadRequestException: If a known length is given for an item other than a
+            top-level TV series.
     """
+    if season and episode_count is not None:
+        return await season_audit(
+            item_id, season, episode_count, offset, min(limit, 100), user
+        )
     if section == "children":
         return await media_children(item_id, offset, limit, user, season=season)
 
