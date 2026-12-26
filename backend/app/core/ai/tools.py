@@ -430,7 +430,7 @@ class MediaItemList(ToolArguments):
     library_id: ResourceID | None = None
     keyword: str | None = Field(default=None, max_length=255)
     path: str | None = Field(
-        default=None, max_length=4096, description="Exact saved item path"
+        default=None, max_length=4096, description="Exact item path"
     )
     page_num: int = Field(default=1, ge=1, strict=True)
     page_size: int = Field(default=10, ge=1, le=50, strict=True)
@@ -452,21 +452,25 @@ class MediaItemQuery(ToolArguments):
 
     item_id: ResourceID
     section: Literal["summary", "metadata", "children"] = "summary"
-    field: str | None = Field(default=None, max_length=128, description="Metadata key")
+    field: str | None = Field(default=None, max_length=128)
     season: int | None = Field(default=None, ge=0, le=SAFE_INTEGER, strict=True)
+    episode_count: int | None = Field(default=None, ge=1, le=SAFE_INTEGER, strict=True)
     offset: int = Field(default=0, ge=0, strict=True)
     limit: int = Field(default=20, ge=1, le=2000, strict=True)
 
     @model_validator(mode="after")
     def check_season(self) -> Self:
-        """Apply a season only to indexed children.
+        """Apply a season and its known length only to indexed children.
 
         Returns:
             The query with an implicit child section for a season-only request.
 
         Raises:
-            ValueError: If an explicit section or metadata key conflicts.
+            ValueError: If an explicit section or metadata key conflicts, or a
+                known length has no numbered season.
         """
+        if self.episode_count is not None and not self.season:
+            raise ValueError("Use episode_count with a season from 1.")
         if self.season is not None:
             if self.field is not None or (
                 "section" in self.model_fields_set and self.section != "children"
@@ -932,13 +936,13 @@ TOOLS = (
     ),
     AssistantTool(
         "get_media_item",
-        "Page metadata/children. Keep season across pages (0 specials). "
-        "indexed_count=distinct episodes. End gaps need known totals.",
+        "Page metadata (field=key)/children. Keep season across pages (0 specials). "
+        "indexed_count=distinct episodes. End gaps need known episode_count.",
         MediaItemQuery,
     ),
     AssistantTool(
         "list_download_tasks",
-        "plan_id=all checks. transfer_failed=last recorded outcome, excludes unknowns. "
+        "plan_id=all checks. transfer_failed=last outcome, excludes unknowns. "
         "active excludes completed. UI N=2N-1/2N. submit_unknown=unconfirmed.",
         DownloadList,
     ),
