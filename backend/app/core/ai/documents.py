@@ -88,6 +88,23 @@ class GraphProposal(GraphReference):
     changes: list[GraphEdit] = Field(default_factory=list, max_length=100)
 
 
+class GraphEditError(ValueError):
+    """Identify the first ordered change that does not fit the base graph."""
+
+    def __init__(self, index: int, change: GraphEdit, reason: str):
+        """Describe the rejected change and how to resubmit the list.
+
+        Args:
+            index: Zero-based position in the submitted changes.
+            change: Rejected operation.
+            reason: Why the operation does not apply, naming the identifiers.
+        """
+        super().__init__(
+            f"changes[{index}] ({change.op}): {reason} No change was applied. Correct "
+            "it and resend the complete list on the same base version."
+        )
+
+
 def apply_changes(document: dict, changes: list[GraphEdit]) -> GraphDocument:
     """Apply explicit edits to an independent copy of the complete graph.
 
@@ -99,7 +116,9 @@ def apply_changes(document: dict, changes: list[GraphEdit]) -> GraphDocument:
         A complete document ready for shared semantic validation.
 
     Raises:
-        ValueError: If identities are ambiguous, missing, or still connected.
+        GraphEditError: If a change names a missing, duplicate or still connected
+            element.
+        ValueError: If the base repeats identifiers or the result is not a graph.
     """
     copied = deepcopy(document)
     nodes = {node["id"]: node for node in copied["nodes"]}
@@ -107,10 +126,12 @@ def apply_changes(document: dict, changes: list[GraphEdit]) -> GraphDocument:
     if len(nodes) != len(copied["nodes"]) or len(edges) != len(copied["edges"]):
         raise ValueError("Base contains duplicate identifiers")
 
-    for change in changes:
+    for index, change in enumerate(changes):
         if isinstance(change, (SetField, RemoveField, RemoveNode, MoveNode)):
             if change.node_id not in nodes:
-                raise ValueError("Unknown node")
+                raise GraphEditError(
+                    index, change, f"Node {change.node_id!r} does not exist."
+                )
             node = nodes[change.node_id]
 
         match change:
@@ -118,28 +139,46 @@ def apply_changes(document: dict, changes: list[GraphEdit]) -> GraphDocument:
                 node["data"][change.field_id] = deepcopy(change.value)
             case RemoveField():
                 if change.field_id not in node["data"]:
-                    raise ValueError("Unknown field")
+                    raise GraphEditError(
+                        index,
+                        change,
+                        f"Node {change.node_id!r} has no field {change.field_id!r}.",
+                    )
                 del node["data"][change.field_id]
             case MoveNode():
                 node["position"] = change.position.model_dump()
             case RemoveNode():
-                if any(
-                    change.node_id in (edge["source"], edge["target"])
-                    for edge in edges.values()
-                ):
-                    raise ValueError("Remove connected edges explicitly first")
+                connected = [
+                    key
+                    for key, edge in edges.items()
+                    if change.node_id in (edge["source"], edge["target"])
+                ]
+                if connected:
+                    raise GraphEditError(
+                        index,
+                        change,
+                        f"Remove the edges of node {change.node_id!r} first: "
+                        f"{', '.join(map(repr, connected[:5]))}"
+                        f"{', and more' if len(connected) > 5 else ''}.",
+                    )
                 del nodes[change.node_id]
             case AddNode():
                 if change.node.id in nodes:
-                    raise ValueError("Duplicate node")
+                    raise GraphEditError(
+                        index, change, f"Node {change.node.id!r} already exists."
+                    )
                 nodes[change.node.id] = change.node.model_dump()
             case AddEdge():
                 if change.edge.id in edges:
-                    raise ValueError("Duplicate edge")
+                    raise GraphEditError(
+                        index, change, f"Edge {change.edge.id!r} already exists."
+                    )
                 edges[change.edge.id] = change.edge.model_dump()
             case RemoveEdge():
                 if change.edge_id not in edges:
-                    raise ValueError("Unknown edge")
+                    raise GraphEditError(
+                        index, change, f"Edge {change.edge_id!r} does not exist."
+                    )
                 del edges[change.edge_id]
 
     return GraphDocument(nodes=list(nodes.values()), edges=list(edges.values()))

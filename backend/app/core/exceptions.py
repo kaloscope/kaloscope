@@ -88,10 +88,23 @@ class ErrorCode(StrEnum):
 
 
 class KaloscopeException(SanicException):
-    """Represent the base application exception."""
+    """Represent the base application exception.
+
+    Set `guidance` in `extra` to tell assistant and MCP models how to correct a
+    request. Production HTTP responses omit `extra`.
+    """
 
     status_code = 500
     quiet = False
+
+    @property
+    def guidance(self) -> str | None:
+        """Read the correction meant for assistant and MCP models.
+
+        Returns:
+            Server-authored instructions, or `None` when none were attached.
+        """
+        return (self.extra or {}).get("guidance")
 
 
 class BadRequestException(KaloscopeException):

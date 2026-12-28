@@ -653,10 +653,11 @@ async def _read(operation: Awaitable[Any]) -> Any:
                 "flow_draft_conflict: Read the latest workflow and review the diff "
                 "again. Do not overwrite or retry with a guessed version."
             ) from None
-        raise ToolError(
-            f"{exc.message}: Correct the input and review the latest state "
-            "before retrying."
-        ) from None
+        guidance = (
+            exc.guidance
+            or "Correct the input and review the latest state before retrying."
+        )
+        raise ToolError(f"{exc.message}: {guidance}") from None
 
 
 def create_server() -> MCPServer:

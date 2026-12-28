@@ -73,7 +73,7 @@ async def complete(
     Args:
         client: Credential-isolated client using the application's network transport.
         base_url: Saved provider API endpoint.
-        preset: Provider preset used for token-limit parameter compatibility.
+        preset: Provider preset used for token-limit and JSON mode compatibility.
         api_key: Decrypted credential, or `None` for an unauthenticated service.
         config: Validated settings with already-rendered prompts.
 
@@ -121,7 +121,8 @@ async def complete(
                 "schema": validator.schema,
             },
         }
-    elif validator is not None:
+    elif validator is not None and preset != AIProviderPreset.ANTHROPIC:
+        # the Anthropic endpoint rejects `json_object`, so only the prompt asks for JSON
         payload["response_format"] = {"type": "json_object"}
 
     headers = {"Accept": "application/json", "Cache-Control": "no-cache, no-store"}

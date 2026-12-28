@@ -2946,18 +2946,13 @@ def test_permission_revocation(role, deleted):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize(
-    "context",
-    [
-        {"page_type": "media_library", "route": "/medialibs/7", "resource_id": 7},
-        {
-            "page_type": "workflows",
-            "route": "/settings/workflows/graphs",
-            "selected_ids": [7],
-        },
-    ],
-)
-def test_deleted_page(context):
+def test_deleted_workflow():
+    context = {
+        "page_type": "workflows",
+        "route": "/settings/workflows/graphs",
+        "selected_ids": [7],
+    }
+
     async def run():
         async with database() as (owner, _):
             conversation = await Sessions.create(

@@ -44,6 +44,7 @@ from app.core.ai.catalog import (
     TASK_ACTION_TOOLS as TASK_ACTION_TOOLS,
 )
 from app.core.ai.documents import (
+    GraphEditError,
     GraphProposal,
     GraphReference,
     apply_changes,
@@ -1922,18 +1923,21 @@ async def execute_tool(
             )
         return tool_error(
             code,
-            "For denied access, stop; permissions must change before retrying. "
+            exc.guidance
+            or "For denied access, stop; permissions must change before retrying. "
             "For a missing resource or version conflict, read the latest accessible "
             "list or record before retrying. Do not guess IDs or versions.",
         )
-    except (ValueError, KeyError, IndexError, TypeError):
+    except (ValueError, KeyError, IndexError, TypeError) as exc:
         # usually a wrong reference, but a defect here raises the same errors
         logger.warning(
             "assistant.tool_invalid call=%s tool=%s", call_id, name, exc_info=True
         )
         return tool_error(
             ErrorCode.BAD_REQUEST,
-            "Check the referenced IDs, paths, and ordered changes. "
+            str(exc)
+            if isinstance(exc, GraphEditError)
+            else "Check the referenced IDs, paths, and ordered changes. "
             "Do not alter the base version.",
         )
     except TimeoutError:
