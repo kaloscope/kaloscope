@@ -110,6 +110,30 @@ def test_output_modes(mode, native_schema):
         assert body["response_format"]["json_schema"]["strict"] is True
 
 
+@pytest.mark.parametrize("native_schema", [False, True])
+def test_anthropic_json(native_schema):
+    def handler(request):
+        body = json.loads(request.content)
+        assert "JSON Schema" in body["messages"][0]["content"]
+        # the compatible endpoint rejects every other response format
+        if body.get("response_format", {"type": "json_schema"})["type"] != (
+            "json_schema"
+        ):
+            return httpx.Response(400)
+        assert ("response_format" in body) is native_schema
+        return httpx.Response(200, json=response('{"title":"Example","year":2026}'))
+
+    result = asyncio.run(
+        call(
+            handler,
+            config(response_format="json_object", native_schema=native_schema),
+            AIProviderPreset.ANTHROPIC,
+        )
+    )
+
+    assert result["json"] == {"title": "Example", "year": 2026}
+
+
 @pytest.mark.parametrize("temperature", [None, 0, 0.7, 2])
 def test_temperature(temperature):
     requests = []

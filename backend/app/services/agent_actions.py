@@ -46,6 +46,7 @@ from app.services.review_common import (
 )
 from app.services.workspace_queries import inspect_workspace
 from app.utils.asyncio import write_in_thread
+from app.utils.disk import is_directory
 from app.utils.json import json_digest
 
 __all__ = [
@@ -54,6 +55,18 @@ __all__ = [
     "inspect_workspace",
     "review_action",
 ]
+
+
+def _invalid(guidance: str) -> BadRequestException:
+    """Build a rejection that tells the requesting model what to correct.
+
+    Args:
+        guidance: Reason and correction, without details the caller cannot access.
+
+    Returns:
+        Exception with the ordinary HTTP error code and the model guidance.
+    """
+    return BadRequestException(extra={"guidance": guidance})
 
 
 async def _preview(change: AdminChange, user: UserInfo) -> dict:
@@ -79,7 +92,10 @@ async def _preview(change: AdminChange, user: UserInfo) -> dict:
     if {
         k for k, v in change.model_dump(exclude={"action"}).items() if v is not None
     } != fields[change.action]:
-        raise BadRequestException
+        raise _invalid(
+            f"{change.action} needs exactly these settings besides action: "
+            f"{', '.join(sorted(fields[change.action]))}."
+        )
     if change.action == "publish_workflow":
         graph = await FlowGraphService.get_accessible(change.target_id, user)
         document = GraphDocument.model_validate(
@@ -129,20 +145,30 @@ async def _preview(change: AdminChange, user: UserInfo) -> dict:
             },
         }
     if change.action == "create_library":
+        if not Path(change.directory).is_absolute():
+            raise _invalid("Use an absolute directory path on the server.")
+        if not is_directory(change.directory):
+            raise _invalid(
+                "The directory does not exist on the server or is not a directory. "
+                "Ask the user to create it or to give another path."
+            )
         body = MediaLibUpsert(
             name=change.name, lib_type=change.library_type, dir=change.directory
         )
-        if not Path(body.dir).is_absolute():
-            raise BadRequestException
         path = Path(body.dir).resolve()
-        for existing in await MediaLib.all().values("name", "dir"):
+        for existing in await MediaLib.all().values("id", "name", "dir"):
+            if existing["name"] == body.name:
+                raise _invalid(
+                    f"Library {existing['id']} already uses this name. Ask the user "
+                    "for another name."
+                )
             other = Path(existing["dir"]).resolve()
-            if (
-                existing["name"] == body.name
-                or other.is_relative_to(path)
-                or path.is_relative_to(other)
-            ):
-                raise BadRequestException
+            if other.is_relative_to(path) or path.is_relative_to(other):
+                raise _invalid(
+                    "The directory is the same as, inside or above the directory of "
+                    f"library {existing['id']} ({existing['name']!r}). Ask the user "
+                    "for a separate directory."
+                )
         return {
             "name": body.name,
             "directory": str(path),
@@ -155,7 +181,7 @@ async def _preview(change: AdminChange, user: UserInfo) -> dict:
     item = await MediaItemService.get_accessible(change.target_id, user)
     if item.lib.lib_type in (LibType.MOVIE, LibType.TV_SHOW):
         if not item.nfo_path:
-            raise BadRequestException
+            raise _invalid("This item has no NFO file, so its title cannot be edited.")
         try:
             state = await asyncio.to_thread(
                 nfo_title, item.lib.dir, item.nfo_path, item.lib.lib_type
@@ -174,7 +200,10 @@ async def _preview(change: AdminChange, user: UserInfo) -> dict:
         item, user, with_cover=False
     )
     if issue or metadata.state == "error":
-        raise BadRequestException
+        raise _invalid(
+            "This item's file or metadata cannot be read, so its title cannot be "
+            "edited. Report this to the user."
+        )
     return {
         "item_id": item.id,
         "library_id": item.lib_id,

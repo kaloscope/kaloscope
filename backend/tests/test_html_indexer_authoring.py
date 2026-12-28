@@ -759,6 +759,35 @@ def test_login_wall(monkeypatch, runtime):
     asyncio.run(run())
 
 
+def test_unreachable_site(monkeypatch, runtime):
+    def refuse(request):
+        raise httpx.ConnectError("refused", request=request)
+
+    async def run():
+        async with (
+            database() as (owner, _),
+            httpx.AsyncClient(transport=httpx.MockTransport(refuse)) as client,
+        ):
+            runtime.ctx.httpx = client
+            runtime.ctx.flow_engine = FlowEngine.__new__(FlowEngine)
+            monkeypatch.setattr(Sanic, "get_app", lambda *_, **__: runtime)
+            graph, _, _ = await fixture_plan()
+            await FlowGraph.filter(id=graph.id).update(
+                definition=definition(indexer_changes()), state="published"
+            )
+
+            preview = await service.DownloadPlanService.search_indexer(
+                service.IndexerSearch(workflow_id=graph.id, keyword="Lantern"), owner
+            )
+
+            # the site is at fault, so the workflow output must not be blamed
+            assert preview["status"] == "failed" and "issues" not in preview
+            assert "workflow logs" in preview["message"]
+            assert await FlowLog.filter(graph_id=graph.id, ended_at=None).exists()
+
+    asyncio.run(run())
+
+
 def test_mcp_parity():
     async def run():
         async with application() as app:

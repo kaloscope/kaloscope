@@ -845,6 +845,83 @@ def test_preview_does_not_write():
     asyncio.run(run())
 
 
+EDGE = {
+    "id": "e",
+    "source": "a",
+    "sourceHandle": "out",
+    "target": "b",
+    "targetHandle": "in",
+}
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        (
+            {"op": "set_field", "node_id": "x", "field_id": "url", "value": ""},
+            "Node 'x' does not exist",
+        ),
+        (
+            {"op": "remove_field", "node_id": "a", "field_id": "url"},
+            "Node 'a' has no field 'url'",
+        ),
+        ({"op": "remove_node", "node_id": "a"}, "edges of node 'a' first: 'e'."),
+        (
+            {"op": "add_node", "node": {"id": "a", "data": {"$schema": "http"}}},
+            "Node 'a' already exists",
+        ),
+        (
+            {"op": "add_edge", "edge": EDGE},
+            "Edge 'e' already exists",
+        ),
+        ({"op": "remove_edge", "edge_id": "x"}, "Edge 'x' does not exist"),
+    ],
+    ids=["node", "field", "connected", "same_node", "same_edge", "edge"],
+)
+def test_rejected_change(change, reason):
+    async def run():
+        async with database():
+            graph = await FlowGraph.create(
+                name="Example",
+                category=GraphCategory.SCHEDULE,
+                state=GraphState.DRAFT,
+                draft={
+                    "nodes": [
+                        {"id": name, "data": {"$schema": "http"}} for name in "ab"
+                    ],
+                    "edges": [EDGE],
+                },
+            )
+            valid = {
+                "op": "set_field",
+                "node_id": "b",
+                "field_id": "url",
+                "value": "https://example.test",
+            }
+
+            result = await tools.execute_tool(
+                "preview_workflow_draft",
+                json.dumps(
+                    {
+                        "workflow_id": graph.id,
+                        "draft_version": 0,
+                        "changes": [valid, change, valid],
+                    }
+                ),
+                ADMIN,
+                conversation_id=1,
+                call_id="test",
+            )
+
+            assert result["error"]["code"] == ErrorCode.BAD_REQUEST
+            guidance = result["error"]["guidance"]
+            assert guidance.startswith(f"changes[1] ({change['op']}): ")
+            assert reason in guidance and "No change was applied" in guidance
+            assert await AssistantSnapshot.all().count() == 0
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("value", [None, False, 1, "set_field", "add_node", {}, []])
 def test_compact_constant(value):
     original = {"type": "string", "const": "set_field"}

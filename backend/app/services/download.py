@@ -2651,10 +2651,11 @@ class DownloadPlanService(BaseService[DownloadPlan], model=DownloadPlan):
         Returns:
             Bounded metadata, reported pagination and validation issues. This runs
             the indexer, which may make HTTP requests and write workflow logs, but
-            does not create a plan or submit downloads. Failed searches are distinct
-            from valid empty results; omitted fields are not validated samples. A
-            site page longer than `page_size` is cut to it instead of failing, and
-            pagination follows the site's page length.
+            does not create a plan or submit downloads. Failed searches, including
+            runs without output, are distinct from valid empty results; omitted
+            fields are not validated samples. A site page longer than `page_size` is
+            cut to it instead of failing, and pagination follows the site's page
+            length.
 
         Raises:
             ForbiddenException: If the indexer is inaccessible or the account
@@ -2726,6 +2727,18 @@ class DownloadPlanService(BaseService[DownloadPlan], model=DownloadPlan):
                 **result,
                 "status": "failed",
                 "message": "Search failed; inspect workflow logs. No plan was created.",
+            }
+        if output is None:
+            # a failed node ends its branch without raising, so the run has no output
+            return {
+                **result,
+                "status": "failed",
+                "message": (
+                    "The workflow returned no output, usually because a node failed, "
+                    "such as when the site is unreachable or refuses the request. "
+                    "Inspect workflow logs before changing the workflow. No plan was "
+                    "created."
+                ),
             }
         # sites with a fixed page length ignore `page_size`, as the search page allows
         errors, _ = check_output("search", output, {"page_num": body.page_num})

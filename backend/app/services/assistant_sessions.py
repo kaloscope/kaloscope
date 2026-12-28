@@ -28,11 +28,14 @@ from app.models.assistant import (
     AssistantTurn,
     AssistantTurnRequest,
     ConversationCreate,
+    MediaItemContext,
+    MediaLibraryContext,
     WorkflowDesignerContext,
     media_resource,
 )
 from app.models.download import DownloadPlan
 from app.models.flow import FlowJob, GraphDocument
+from app.models.media import MediaLib
 from app.models.user import UserInfo, UserRole
 from app.services.flow import FlowGraphService
 from app.services.media import MediaLibService
@@ -745,7 +748,9 @@ class AssistantSessionService:
             user: Authenticated account.
 
         Returns:
-            The persisted turn in the claimed conversation.
+            The persisted turn in the claimed conversation. Its page context leaves
+            out deleted dashboard works, and is empty once the page's library is
+            deleted.
 
         Raises:
             KaloscopeException: If the request is active or duplicated.
@@ -757,15 +762,32 @@ class AssistantSessionService:
         await cls.recover(conversation)
 
         context = body.context.model_dump(mode="json") if body.context else None
+        if isinstance(body.context, MediaLibraryContext | MediaItemContext):
+            library_id = (
+                body.context.library_id
+                if isinstance(body.context, MediaItemContext)
+                else body.context.resource_id
+            )
+            if not await MediaLib.exists(id=library_id):
+                # the page stays open after its library is deleted
+                context = None
         resource_ids: list[int | str] = []
         if context:
             # page references are rechecked now and with every later history read
             if context["page_type"] == "dashboard":
                 from app.services.media import MediaItemService
 
+                missing = set()
                 for item_id in {*context["watch_ids"], *context["read_ids"]}:
-                    item = await MediaItemService.get_accessible(item_id, user)
-                    resource_ids.append(media_resource(item.lib_id))
+                    try:
+                        item = await MediaItemService.get_accessible(item_id, user)
+                    except NotFoundException:
+                        # the page may still show works deleted since it loaded
+                        missing.add(item_id)
+                    else:
+                        resource_ids.append(media_resource(item.lib_id))
+                for key in ("watch_ids", "read_ids"):
+                    context[key] = [i for i in context[key] if i not in missing]
             elif context["page_type"] == "web_search":
                 if context["workflow_id"]:
                     resource_ids.append(context["workflow_id"])

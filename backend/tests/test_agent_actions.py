@@ -201,6 +201,72 @@ def test_permission_expiry():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(
+    ("fields", "reason"),
+    [
+        ({"name": "Shows"}, "already uses this name"),
+        ({"directory": "shows/new"}, "same as, inside or above"),
+        ({"directory": "."}, "same as, inside or above"),
+        ({"directory": "missing"}, "does not exist on the server"),
+        ({"library_type": None}, "directory, library_type, name"),
+    ],
+    ids=["name", "inside", "above", "missing", "fields"],
+)
+def test_library_rejection(tmp_path, fields, reason):
+    async def run():
+        async with database() as (owner, _):
+            for name in ("shows/new", "free"):
+                (tmp_path / name).mkdir(parents=True)
+            await MediaLib.create(
+                name="Shows",
+                dir=str(tmp_path / "shows"),
+                priority=1,
+                lib_type="tv_show",
+            )
+            values = {"name": "New", "directory": "free", "library_type": "tv_show"}
+            values |= fields
+            change = AdminChange(
+                action="create_library",
+                **{**values, "directory": str(tmp_path / values["directory"])},
+            )
+
+            result = await execute_tool(
+                "review_workspace_change",
+                change.model_dump_json(exclude_none=True),
+                owner,
+                conversation_id=1,
+                call_id="test",
+            )
+            with pytest.raises(ToolError, match=reason):
+                await _read(review_action(change, owner))
+
+            assert result["error"]["code"] == ErrorCode.BAD_REQUEST
+            assert reason in result["error"]["guidance"]
+            assert not await AgentAdminReview.all().exists()
+
+    asyncio.run(run())
+
+
+def test_relative_directory(tmp_path, monkeypatch):
+    async def run():
+        async with database() as (owner, _):
+            (tmp_path / "media").mkdir()
+            monkeypatch.chdir(tmp_path)
+            change = AdminChange(
+                action="create_library",
+                name="New",
+                directory="media",
+                library_type="tv_show",
+            )
+
+            with pytest.raises(BadRequestException) as error:
+                await review_action(change, owner)
+
+            assert "absolute" in error.value.guidance
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("field", ["name", "directory", "title"])
 def test_blank_change(field):
     with pytest.raises(ValidationError):
