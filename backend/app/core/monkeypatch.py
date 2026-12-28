@@ -21,6 +21,9 @@ def apply_monkey_patches():
     # preserve SQLite rows and indexes during migrations
     _patch_tortoise_sqlite_migrations()
 
+    # release the SQLite lock when a request is cancelled in `BEGIN`
+    _patch_tortoise_sqlite_transactions()
+
 
 def _patched_get_ssl_context(app: Sanic, ssl: ssl.SSLContext | None) -> ssl.SSLContext:
     """Patched version of get_ssl_context that allows self-signed TLS in PROD mode.
@@ -73,3 +76,37 @@ def _patch_tortoise_sqlite_migrations():
         await original(self, model, old_field, new_field)
 
     SqliteSchemaEditor._alter_field = _alter_field
+
+
+def _patch_tortoise_sqlite_transactions():
+    """Undo a SQLite transaction that is interrupted while it starts.
+
+    Python skips `__aexit__` when `__aenter__` fails, so a request cancelled
+    during `BEGIN` would keep the process-wide connection lock forever.
+    """
+    from tortoise.backends.sqlite.client import SqliteTransactionContext
+    from tortoise.connection import get_connections
+
+    async def __aenter__(self):
+        """Start the transaction, or leave the connection unlocked and idle.
+
+        Returns:
+            The connection wrapper used inside the transaction.
+        """
+        await self._trxlock.acquire()
+        try:
+            await self.ensure_connection()
+            self.token = get_connections().set(self.connection_name, self.connection)
+        except BaseException:
+            self._trxlock.release()
+            raise
+
+        try:
+            await self.connection.begin()
+        except BaseException as exc:
+            # `BEGIN` may still be queued on the connection thread, so roll it back
+            await self.__aexit__(type(exc), exc, exc.__traceback__)
+            raise
+        return self.connection
+
+    SqliteTransactionContext.__aenter__ = __aenter__

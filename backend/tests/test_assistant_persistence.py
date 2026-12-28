@@ -9,7 +9,14 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
-from openai import AsyncOpenAI
+from openai import (
+    APIConnectionError,
+    APITimeoutError,
+    AsyncOpenAI,
+    AuthenticationError,
+    BadRequestError,
+    InternalServerError,
+)
 from tortoise import timezone
 
 from app.core.ai import history, tools
@@ -2459,23 +2466,62 @@ def test_summary_fact_suffix(monkeypatch):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("malformed", [False, True])
-def test_summary_failure_preserves_history(monkeypatch, malformed):
+def summary_reply(content, finish="stop"):
+    """Build a completed summary response.
+
+    Args:
+        content: Reply text, valid or not.
+        finish: Provider finish reason.
+
+    Returns:
+        An SDK-shaped completion without usage.
+    """
+    message = SimpleNamespace(content=content)
+    return SimpleNamespace(
+        usage=None, choices=[SimpleNamespace(finish_reason=finish, message=message)]
+    )
+
+
+def summary_error(kind, status=None):
+    """Build a provider error raised by a summary request.
+
+    Args:
+        kind: SDK exception class.
+        status: HTTP status, or `None` for a transport failure.
+
+    Returns:
+        The exception as the SDK raises it.
+    """
+    upstream = httpx.Request("POST", "https://example.test/v1/chat/completions")
+    if status is None:
+        return kind(request=upstream)
+    return kind("refused", response=httpx.Response(status, request=upstream), body=None)
+
+
+def connect_timeout():
+    """Build the timeout of a provider that never accepted a connection.
+
+    Returns:
+        The SDK exception with its transport cause.
+    """
+    error = summary_error(APITimeoutError)
+    error.__cause__ = httpx.ConnectTimeout("unreachable")
+    return error
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        RuntimeError("upstream unavailable"),
+        summary_error(APIConnectionError),
+        connect_timeout(),
+        summary_error(AuthenticationError, 401),
+        summary_error(InternalServerError, 503),
+    ],
+)
+def test_summary_outage(monkeypatch, error):
     monkeypatch.setattr(history, "budgets", lambda _, **__: (12000, 1000))
-    completion = SimpleNamespace(
-        usage=None,
-        choices=[
-            SimpleNamespace(
-                finish_reason="stop",
-                message=SimpleNamespace(content='{"source_turn_ids":[999999]}'),
-            )
-        ],
-    )
-    create = (
-        AsyncMock(return_value=completion)
-        if malformed
-        else AsyncMock(side_effect=RuntimeError("upstream unavailable"))
-    )
+    create = AsyncMock(side_effect=error)
     client = completion_client(create)
 
     async def run():
@@ -2505,6 +2551,171 @@ def test_summary_failure_preserves_history(monkeypatch, malformed):
                 == 4
             )
             assert create.await_count == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("content", "sources"),
+    [
+        ('{"goals":["Keep 1080p"],"source_turn_ids":[2]}', [2]),
+        ('```json\n{"goals":["Keep 1080p"],"source_turn_ids":[2]}\n```', [2]),
+        ('<think>{"goals":["No"]}</think>\n{"goals":["Keep 1080p"]}', [1, 2]),
+        ('Summary of {title}:\n{"goals":["Keep 1080p"],"notes":"x"} Done.', [1, 2]),
+        ('{"goals":["Keep 1080p"],"decisions":null,"source_turn_ids":[]}', [1, 2]),
+        ('{"summary":{"goals":["Keep 1080p"]}}', [1, 2]),
+    ],
+)
+def test_summary_formats(content, sources):
+    summary = history.parse_summary(content, [1, 2])
+
+    assert summary.goals == ["Keep 1080p"]
+    assert summary.source_turn_ids == sources
+    assert not summary.decisions
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "",
+        "No JSON here",
+        "[1, 2]",
+        '{"goals":[]}',
+        '{"goals":["cut off',
+        '{"goals":["\\ud83d"]}',
+        '{"a":' * 400_000,
+        '{"previous_summary":{"goals":["Old"]},"turn_ids":[1],"messages":[]}',
+    ],
+)
+def test_summary_invalid(content):
+    with pytest.raises(ValueError, match="No valid summary"):
+        history.parse_summary(content, [1])
+
+
+@pytest.mark.parametrize(
+    ("outcome", "requests", "saves"),
+    [
+        (summary_reply('{"goals":["Continue"],"source_turn_ids":[999999]}'), 2, True),
+        (summary_reply("I cannot write JSON."), 2, True),
+        (summary_reply('{"goals":["Cont', "length"), 2, True),
+        (SimpleNamespace(usage=None, choices=None), 1, False),
+        (summary_error(BadRequestError, 400), 1, False),
+        (summary_error(APITimeoutError), 1, True),
+    ],
+    ids=["sources", "text", "length", "empty", "rejected", "timeout"],
+)
+def test_summary_fallback(monkeypatch, outcome, requests, saves):
+    monkeypatch.setattr(history, "budgets", lambda _, **__: (12000, 1000))
+    create = AsyncMock(side_effect=[outcome] * requests * 2)
+    client = completion_client(create)
+
+    async def run():
+        async with database() as (owner, _):
+            chat = await Sessions.create(
+                ConversationCreate.model_validate({"model": MODEL}), owner
+            )
+            ids = []
+            for index in range(5):
+                turn = await Sessions.begin(
+                    chat["id"], request(str(index), prompt=f"Request {index}"), owner
+                )
+                await AssistantToolCall.create(
+                    turn=turn,
+                    call_id=f"call-{index}",
+                    name="get_download_task",
+                    arguments="{}",
+                    status="complete",
+                    result={
+                        "id": f"call-{index}",
+                        "name": "get_download_task",
+                        "ok": True,
+                        "data": {"id": index + 1},
+                    },
+                )
+                await Sessions.finish(
+                    turn, content=f"Reply {index}. " * 200, status="complete"
+                )
+                ids.append(turn.id)
+
+            current = await Sessions.begin(chat["id"], request("active"), owner)
+            messages, _, compacted = await history.prepare_context(
+                client, current, owner, "system", [], None
+            )
+
+            header, _, data = messages[1]["content"].partition("\n")
+            summary = loads(data)
+            dropped = ids.index(summary["through_turn_id"]) + 1
+            assert compacted and 0 < dropped < len(ids)
+            assert history.context_size(messages, []) <= 12000 - 1000 - 4096
+            # the request and tool facts of each dropped turn stay available
+            assert f"Turns {ids[0]}-{ids[dropped - 1]} have no summary" in header
+            assert summary["goals"] == [f"Request {i}" for i in range(dropped)]
+            assert [f["id"] for f in summary["facts"]] == [
+                f"call-{i}" for i in range(dropped)
+            ]
+            assert "Reply 0" not in data
+            contents = [message["content"] for message in messages[2:]]
+            assert [c for c in contents if c.startswith("Request")] == [
+                f"Request {i}" for i in range(dropped, len(ids))
+            ]
+            stored = await AssistantTurn.get(id=ids[0])
+            assert stored.content.startswith("Reply 0")
+
+            # only failures caused by the summary itself replace the stored history
+            stored_chat = await Sessions.owned(chat["id"], owner)
+            assert stored_chat.summary_through == (ids[dropped - 1] if saves else 0)
+            assert bool(stored_chat.summary) is saves
+
+            await Sessions.finish(current, content="Done", status="complete")
+            following = await Sessions.begin(chat["id"], request("next"), owner)
+            following_messages, _, _ = await history.prepare_context(
+                client, following, owner, "system", [], None
+            )
+            assert "have no summary" in following_messages[1]["content"]
+            assert create.await_count == (requests if saves else requests * 2)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(("budget", "quoted"), [(20000, 20), (3000, 4), (200, 0)])
+def test_summary_quotes(budget, quoted):
+    batch = [AssistantTurn(id=i, prompt=f"{i:02}" + "剧" * 300) for i in range(1, 21)]
+    previous = {"goals": ["Keep 1080p"], "constraints": ["No specials"]}
+
+    summary = history._quoted_summary(previous, batch, budget)
+
+    # new requests never displace what an earlier summary retained
+    assert summary["goals"][0] == "Keep 1080p"
+    assert summary["constraints"] == ["No specials"]
+    assert summary["goals"][1:] == [t.prompt[:200] for t in batch[20 - quoted :]]
+    assert len(dumps(summary)) <= budget
+
+
+def test_oversized_history(monkeypatch):
+    # the pasted text fits the model it was sent to, but not the next one
+    monkeypatch.setattr(history, "budgets", lambda _, **__: (12000, 1000))
+    create = AsyncMock()
+    client = completion_client(create)
+
+    async def run():
+        async with database() as (owner, _):
+            chat = await Sessions.create(
+                ConversationCreate.model_validate({"model": MODEL}), owner
+            )
+            pasted = await Sessions.begin(
+                chat["id"], request("paste", prompt="Check this: " + "x" * 12000), owner
+            )
+            await Sessions.finish(pasted, content="Checked", status="complete")
+            turn = await Sessions.begin(chat["id"], request("next"), owner)
+            messages, _, compacted = await history.prepare_context(
+                client, turn, owner, "system", [], None
+            )
+
+            saved = await Sessions.owned(chat["id"], owner)
+            assert compacted and saved.summary_through == pasted.id
+            assert saved.summary["goals"] == [("Check this: " + "x" * 12000)[:200]]
+            assert history.context_size(messages, []) <= 12000 - 1000 - 4096
+            create.assert_not_awaited()
 
     asyncio.run(run())
 
@@ -3389,8 +3600,7 @@ def test_final_answer_context(monkeypatch):
                     chunk(finish="tool_calls"),
                 ]
             )
-        assert "tools" not in body
-        assert body["tool_choice"] == "none"
+        assert "tools" not in body and "tool_choice" not in body
         assert '"output_count":17' in dumps(body["messages"]).decode().replace(
             '\\"', '"'
         )
@@ -3731,7 +3941,7 @@ def test_created_draft_schemas(monkeypatch, narration):
                 history.context_size(streams[-1]["messages"], tools.tool_schemas(owner))
                 <= 32000 - 4096
             )
-            assert streams[-1].get("tool_choice") != "none"
+            assert streams[-1].get("tools")
             assert "preview_workflow_draft" in {
                 tool["function"]["name"] for tool in streams[-1]["tools"]
             }
@@ -4286,7 +4496,7 @@ def test_node_knowledge_budget(monkeypatch, narration):
                 history.context_size(streams[-1]["messages"], tools.tool_schemas(owner))
                 <= 32000 - 4096
             )
-            assert streams[-1].get("tool_choice") != "none"
+            assert streams[-1].get("tools")
 
             results = []
             for message in streams[-1]["messages"]:
@@ -4601,7 +4811,7 @@ def test_authoring_build(monkeypatch, narration, designer):
                         history.context_size(
                             item["messages"], tools.tool_schemas(owner)
                         ),
-                        item.get("tool_choice"),
+                        bool(item.get("tools")),
                     )
                     for item in streams
                 ],

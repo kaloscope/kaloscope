@@ -13,6 +13,7 @@ from hishel.httpx import AsyncCacheTransport
 from sanic import Sanic
 from sanic.log import Colors, logger
 from tortoise import Tortoise
+from tortoise.context import TortoiseContext
 from tortoise.migrations.api import migrate
 
 import app.routes as routes
@@ -36,6 +37,7 @@ from app.core.middleware import SessionHolder, on_request, on_response
 from app.core.monkeypatch import apply_monkey_patches
 from app.core.transcode.transcoder import shutdown_monitors
 from app.mcp import close_mcp, start_mcp
+from app.services.assistant_sessions import AssistantSessionService
 from app.utils.crypto import load_key
 from app.utils.importer import register_blueprints
 from app.utils.json import dumps, loads
@@ -74,6 +76,7 @@ async def main_process_start(app: Sanic):
     await init_workspace(app)
     await init_secret_key(app)
     await upgrade_db(app)
+    await recover_assistant(app)
     await start_log_collector(app)
 
 
@@ -229,6 +232,18 @@ async def upgrade_db(app: Sanic):
     await migrate(config=tortoise_config)
     await Tortoise.close_connections()
     logger.debug(_msg(Colors.BLUE, "Database schema upgraded."), _worker(app))
+
+
+async def recover_assistant(app: Sanic):
+    """Interrupt assistant replies that the previous server process left running.
+
+    Args:
+        app: Application instance for the current process.
+    """
+    async with TortoiseContext() as context:
+        await context.init(config=tortoise_config)
+        await AssistantSessionService.recover_all()
+    logger.debug(_msg(Colors.BLUE, "Assistant conversations recovered."), _worker(app))
 
 
 async def start_log_collector(app: Sanic):

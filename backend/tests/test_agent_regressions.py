@@ -194,7 +194,7 @@ async def replay(monkeypatch, batches, preset=None, *, prompt="Continue"):
         )
         index = len(catalogs)
         offered = {entry["function"]["name"] for entry in body.get("tools", [])}
-        catalogs.append(offered if body.get("tool_choice") != "none" else set())
+        catalogs.append(offered)
         if index == len(batches):
             return response([chunk({"role": "assistant", "content": "Done"}, "stop")])
         calls = [

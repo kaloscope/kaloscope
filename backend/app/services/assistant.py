@@ -1104,7 +1104,7 @@ class AssistantService:
                 async with client.chat.completions.stream(
                     model=turn.model["model_id"],
                     messages=request_messages,
-                    tool_choice="none" if finish_only else omit,
+                    # OpenAI rejects any `tool_choice` sent without tools
                     tools=omit if finish_only else request_schemas,
                     max_completion_tokens=(generation_output or omit)
                     if openai_options
@@ -1153,7 +1153,8 @@ class AssistantService:
                             yield AssistantEvent(
                                 event="text_delta", data={"text": delta}
                             )
-                        elif event.type == "refusal.delta":
+                        elif event.type == "refusal.delta" and event.delta:
+                            # some endpoints send an empty refusal with every answer
                             raise KaloscopeException(ErrorCode.AI_OUTPUT_REFUSED)
 
                     completion = await stream.get_final_completion()

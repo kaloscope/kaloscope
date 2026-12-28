@@ -585,6 +585,35 @@ def test_invalid_stream(monkeypatch, chunks, code):
     assert upstream.is_closed
 
 
+@pytest.mark.parametrize("preset", [AIProviderPreset.OPENAI, None])
+def test_empty_refusal(monkeypatch, preset):
+    requests = []
+
+    def handler(request):
+        requests.append(json.loads(request.content))
+        delta = {"role": "assistant", "refusal": ""}
+        if len(requests) == 1:
+            calls = delta | {"content": "", "tool_calls": [call_delta()]}
+            return response([chunk(calls), chunk(finish="tool_calls")])
+        return response(
+            [
+                chunk(delta | {"content": ""}),
+                chunk({"content": "ok", "refusal": ""}),
+                chunk(finish="stop"),
+            ]
+        )
+
+    configure(monkeypatch, handler, preset=preset)
+    execute = AsyncMock(return_value={"ok": True, "data": {"items": []}})
+    monkeypatch.setattr(service, "execute_tool", execute)
+    events = asyncio.run(collect())
+
+    assert [e.data["text"] for e in events if e.event == "text_delta"] == ["ok"]
+    assert events[-1].event == "done"
+    execute.assert_awaited_once()
+    assert not any("refusal" in message for message in requests[-1]["messages"])
+
+
 def test_keyless_client(monkeypatch):
     requests = []
     monkeypatch.setenv("OPENAI_API_KEY", "unrelated-key")
@@ -1003,7 +1032,7 @@ def test_canvas_final_reply(monkeypatch, code):
     events = asyncio.run(collect(turn))
 
     assert events[-1].event == "done", events[-1].data
-    assert requests[-1]["tool_choice"] == "none"
+    assert "tools" not in requests[-1] and "tool_choice" not in requests[-1]
     assert "tool-call syntax" in requests[-1]["messages"][-1]["content"]
 
 
@@ -1148,7 +1177,8 @@ def test_call_limits(monkeypatch, limit):
         0 if limit == "MAX_MODEL_TURNS" else 1
     )
     assert len(requests) == (1 if limit == "MAX_MODEL_TURNS" else 2)
-    assert json.loads(requests[-1].content)["tool_choice"] == "none"
+    final = json.loads(requests[-1].content)
+    assert "tools" not in final and "tool_choice" not in final
 
 
 @pytest.mark.parametrize(
@@ -1177,8 +1207,7 @@ def test_final_answer_at_limit(monkeypatch, limit, value, call_count):
                     chunk(finish="tool_calls"),
                 ]
             )
-        assert body["tool_choice"] == "none"
-        assert "tools" not in body
+        assert "tools" not in body and "tool_choice" not in body
         assert body["messages"][-2]["role"] == "tool"
         assert body["messages"][-1]["role"] == "system"
         assert "remaining unknowns" in body["messages"][-1]["content"]
@@ -1296,8 +1325,7 @@ def test_remaining_tool_budget(monkeypatch):
                     chunk(finish="tool_calls"),
                 ]
             )
-        assert body["tool_choice"] == "none"
-        assert "tools" not in body
+        assert "tools" not in body and "tool_choice" not in body
         assert [
             item["tool_call_id"] for item in body["messages"] if item["role"] == "tool"
         ] == [
@@ -1392,8 +1420,7 @@ def test_repeated_invalid_call(monkeypatch, arguments):
     configure(monkeypatch, handler)
     events = asyncio.run(collect())
 
-    assert requests[-1].get("tool_choice") == "none"
-    assert "tools" not in requests[-1]
+    assert "tools" not in requests[-1] and "tool_choice" not in requests[-1]
     assert "tools" in requests[1]
     assert [e.data["error"]["code"] for e in events if e.event == "tool_result"] == [
         "bad_request",
@@ -1457,7 +1484,7 @@ def test_tool_progress(monkeypatch, batches, finish_only):
 
     assert events[-1].event == "done"
     assert execute.await_count == sum(map(len, batches))
-    assert (requests[-1].get("tool_choice") == "none") is finish_only
+    assert "tool_choice" not in requests[-1]
     assert bool(requests[-1].get("tools")) is not finish_only
 
 

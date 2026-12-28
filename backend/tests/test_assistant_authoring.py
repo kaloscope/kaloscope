@@ -388,7 +388,7 @@ def test_generate_and_repair(monkeypatch, movie, verbose, read_back):
 
             assert events[-1].event == "done", (
                 events[-1],
-                [(len(s["messages"]), s.get("tool_choice")) for s in streams],
+                [(len(s["messages"]), bool(s.get("tools"))) for s in streams],
             )
             assert len(streams) == 7
             results = [event.data for event in events if event.event == "tool_result"]

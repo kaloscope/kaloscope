@@ -642,7 +642,7 @@ def test_query_budget(monkeypatch):
         assert facts["total"] == 15 and facts["page_counts"]["returned"] == 15
         assert facts["filters"] == data["filters"]
         assert facts["timezone"] == "UTC"
-        assert body.get("tool_choice") != "none"
+        assert body.get("tools")
 
         return response(
             [
