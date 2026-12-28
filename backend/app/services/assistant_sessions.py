@@ -548,16 +548,34 @@ class AssistantSessionService:
                 lease_until__lt=timezone.now(),
             ).update(active_request=None, lease_until=None)
             if released:
-                turns = AssistantTurn.filter(
-                    conversation_id=conversation.id, status="streaming"
-                )
-                ids = await turns.values_list("id", flat=True)
-                await turns.update(
-                    status="interrupted", error="assistant_stream_interrupted"
-                )
-                await AssistantToolCall.filter(
-                    turn_id__in=ids, status="running"
-                ).update(status="interrupted")
+                await cls._interrupt(conversation_id=conversation.id)
+
+    @classmethod
+    async def recover_all(cls) -> None:
+        """Interrupt every attempt left behind by the previous server process.
+
+        Call this only before workers start. A lease that still has time left
+        would otherwise block its conversation until it expires.
+        """
+        async with in_transaction():
+            await AssistantConversation.exclude(active_request=None).update(
+                active_request=None, lease_until=None
+            )
+            await cls._interrupt()
+
+    @staticmethod
+    async def _interrupt(**filters: Any) -> None:
+        """Mark unfinished turns and their running tool calls as interrupted.
+
+        Args:
+            **filters: Turn conditions limiting which attempts are affected.
+        """
+        turns = AssistantTurn.filter(status="streaming", **filters)
+        ids = await turns.values_list("id", flat=True)
+        await turns.update(status="interrupted", error="assistant_stream_interrupted")
+        await AssistantToolCall.filter(turn_id__in=ids, status="running").update(
+            status="interrupted"
+        )
 
     @classmethod
     async def snapshot(
