@@ -738,6 +738,8 @@ class AssistantService:
 
         Raises:
             KaloscopeException: If the output is incomplete or a limit is exceeded.
+            ForbiddenException: If the account loses the administrator role. No
+                further tool call is executed.
             APIError: If the provider request fails.
             TimeoutError: If the next SDK event exceeds `MODEL_TIMEOUT` seconds.
         """
@@ -1037,6 +1039,7 @@ class AssistantService:
                 MAX_CONTEXT_BYTES, input_budget - output_budget
             ):
                 raise KaloscopeException(ErrorCode.ASSISTANT_CONTEXT_LIMIT)
+            await require_browser_admin(user)
             if not await AssistantSessionService.allowed(turn.resource_ids, user):
                 raise KaloscopeException(ErrorCode.PERMISSION_DENIED, status_code=403)
 
@@ -1278,6 +1281,8 @@ class AssistantService:
             for call in calls:
                 info = {"id": uuid4().hex, "name": call.function.name}
                 yield AssistantEvent(event="tool_start", data=info)
+                # a slow browser can hold the event above while the role is revoked
+                await require_browser_admin(user)
                 await AssistantToolCall.create(
                     turn_id=turn.id,
                     call_id=info["id"],

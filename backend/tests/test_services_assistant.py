@@ -83,6 +83,7 @@ def stored_context(monkeypatch):
         )
 
     monkeypatch.setattr(service, "prepare_context", prepare)
+    monkeypatch.setattr(service, "require_browser_admin", AsyncMock())
     monkeypatch.setattr(
         service.AssistantSessionService, "allowed", AsyncMock(return_value=True)
     )
