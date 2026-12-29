@@ -25,6 +25,7 @@ from app.core.ai.queries import workflow_list
 from app.core.config import KaloscopeConfig
 from app.core.exceptions import (
     BadRequestException,
+    ErrorCode,
     KaloscopeException,
     NotFoundException,
 )
@@ -2942,6 +2943,69 @@ def test_permission_revocation(role, deleted):
 
             assert await Sessions.allowed(sources, owner) is readable
             assert not await Sessions.allowed([*sources, "unknown:1"], owner)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("moment", "rounds", "started"),
+    [
+        ("text_delta", [["create_workflow_draft"]], 0),
+        ("tool_result", [["list_workflows", "create_workflow_draft"]], 1),
+        ("tool_result", [["list_workflows"], ["create_workflow_draft"]], 1),
+        ("tool_start", [["create_workflow_draft"]], 0),
+    ],
+    ids=["streaming", "between_tools", "next_request", "slow_browser"],
+)
+def test_revoked_admin(monkeypatch, moment, rounds, started):
+    arguments = {
+        "list_workflows": {},
+        "create_workflow_draft": {
+            "name": "Nightly",
+            "category": "schedule",
+            "description": "Nightly cleanup",
+        },
+    }
+    requests = []
+
+    def handler(upstream):
+        requests.append(upstream)
+        if len(requests) > len(rounds):
+            return response([chunk({"role": "assistant", "content": "Done"}, "stop")])
+        calls = [
+            call_delta(name, dumps(arguments[name]).decode(), f"call-{index}", index)
+            for index, name in enumerate(rounds[len(requests) - 1])
+        ]
+        return response(
+            [
+                chunk({"role": "assistant", "content": "Working on it."}),
+                chunk({"tool_calls": calls}, "tool_calls"),
+            ]
+        )
+
+    configure(monkeypatch, handler)
+
+    async def run():
+        async with database() as (owner, _):
+            conversation = await Sessions.create(
+                ConversationCreate.model_validate({"model": MODEL}), owner
+            )
+            events = []
+            async for event in AssistantService.persistent_stream(
+                conversation["id"], request(), owner
+            ):
+                events.append(event)
+                if event.event == moment:
+                    await User.filter(id=owner.id).update(role="user")
+
+            assert not await FlowGraph.exists()
+            assert events[-1].event == "error"
+            assert events[-1].data["code"] == ErrorCode.FORBIDDEN
+            assert len(requests) == 1
+            # a refused call is never recorded as started
+            assert await AssistantToolCall.all().count() == started
+            turn = await AssistantTurn.get(conversation_id=conversation["id"])
+            assert (turn.status, turn.error) == ("error", ErrorCode.FORBIDDEN)
 
     asyncio.run(run())
 
