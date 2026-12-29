@@ -14,6 +14,7 @@
     Resp,
     TaskActionOutcome
   } from '$lib/types';
+  import { isHTTPError } from 'ky';
   import BatchPlanDialog from '../library/BatchPlanDialog.svelte';
 
   const {
@@ -65,6 +66,7 @@
   let planDialog: BatchPlanDialog | undefined = $state();
   // a reviewed plan may be confirmed, stopped or finished in its dialog
   let livePlan = $state<MediaBatch | null>(null);
+  let planExpired = $state(false);
   const reviewedBatch = $derived(tool.name === 'review_media_batch' && batch?.valid ? batchId : null);
 
   $effect(() => {
@@ -72,13 +74,14 @@
     if (id === null) return;
 
     api
-      .get(`media/batch/${id}`, { retry: 0 })
+      .get(`media/batch/${id}`, { retry: 0, context: { silentErrors: true } })
       .json<Resp<MediaBatch>>()
       .then(({ data }) => {
         if (reviewedBatch === id) livePlan = data;
       })
-      .catch(() => {
-        // an expired plan keeps the review's own status
+      .catch((error) => {
+        // only unconfirmed plans are ever deleted; other failures keep the review's own status
+        if (reviewedBatch === id) planExpired = isHTTPError(error) && error.response.status === 404;
       });
   });
 
@@ -262,16 +265,20 @@
     ])}
   </p>
 {:else if changeKind && !isAssistantReview(tool.result) && tool.name.startsWith('review_') && tool.result?.ok && tool.result.data?.valid}
-  <p class="ml-8 text-xs leading-5 text-base-content/60">{changeMessage(changeKind, 'reviewed')}</p>
+  <p class="ml-8 text-xs leading-5 text-base-content/60">
+    {changeMessage(changeKind, planExpired ? 'expired' : 'reviewed')}
+  </p>
 {/if}
 {#if batchId !== null}
-  <button
-    type="button"
-    class="btn ml-8 btn-outline btn-sm"
-    onclick={() => planDialog?.showModal(livePlan?.id ?? batchId)}
-  >
-    {$_('assistant.media_batch.view_plan')}
-  </button>
+  {#if !planExpired}
+    <button
+      type="button"
+      class="btn ml-8 btn-outline btn-sm"
+      onclick={() => planDialog?.showModal(livePlan?.id ?? batchId)}
+    >
+      {$_('assistant.media_batch.view_plan')}
+    </button>
+  {/if}
   <BatchPlanDialog
     bind:this={planDialog}
     onstate={(plan) => {
