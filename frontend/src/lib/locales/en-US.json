@@ -1772,6 +1772,7 @@
     },
     "media_batch": {
       "reviewed": "Not applied yet. Confirm this plan to apply it.",
+      "expired": "This plan has expired",
       "view_plan": "View Full Plan",
       "completed": "Batch finished: {0} done",
       "partial": "Batch finished: {0} done, {1} skipped or failed. Open the plan for reasons.",
