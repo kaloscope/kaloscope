@@ -30,11 +30,13 @@ from app.core.ai.queries import (
     DOWNLOAD_STORED_FIELDS,
     download_plans,
     download_task_details,
+    log_detail,
     media_children,
+    media_details,
     season_audit,
-    season_coverage,
     trial_run,
     workflow_documents,
+    workflow_logs,
 )
 from app.core.ai.tools import compact_parameters
 from app.core.constants import MCP_PATH
@@ -120,6 +122,7 @@ from app.models.mcp_results import (
     WorkflowDraftResult,
     WorkflowDraftVersion,
     WorkflowJob,
+    WorkflowLogDetail,
     WorkflowLogs,
     WorkflowReference,
     WorkflowResult,
@@ -129,7 +132,6 @@ from app.models.mcp_results import (
 from app.models.media import (
     LibraryConfig,
     LibraryScan,
-    LibType,
     MediaBatch,
     MediaChangeApply,
     MediaQuery,
@@ -154,7 +156,6 @@ from app.services.download_diagnostics import IngestionQuery, diagnose_ingestion
 from app.services.flow import (
     FlowGraphService,
     FlowJobService,
-    FlowLogService,
     FlowRunService,
     FlowTemplateService,
 )
@@ -642,9 +643,10 @@ async def _read(operation: Awaitable[Any]) -> Any:
             "Ask an administrator "
             "to review account access; retry only after permissions change."
         ) from None
-    except NotFoundException:
+    except NotFoundException as exc:
         raise ToolError(
-            "The requested resource was not found. Refresh the corresponding "
+            exc.guidance
+            or "The requested resource was not found. Refresh the corresponding "
             "accessible resource list and use a returned ID instead of guessing."
         ) from None
     except KaloscopeException as exc:
@@ -1651,8 +1653,9 @@ def create_server() -> MCPServer:
     @server.tool(
         access="read",
         description=(
-            "Read recent retained execution log groups (newest first) for a workflow "
-            "without running it."
+            "Summarize recent retained executions (newest first): status, node "
+            "errors, output count and sample. Read stored values with "
+            "`read_workflow_log`."
         ),
     )
     async def get_workflow_logs(
@@ -1667,12 +1670,11 @@ def create_server() -> MCPServer:
                 ge=1,
                 le=20,
                 strict=True,
-                description="Maximum recent execution groups, from 1 to 20; "
-                "defaults to 5. Counts executions, not individual log entries.",
+                description="Maximum recent executions, from 1 to 20; defaults to 5.",
             ),
         ] = 5,
     ) -> WorkflowLogs:
-        """Read the latest retained execution logs without running a workflow.
+        """Summarize the latest retained executions without running a workflow.
 
         Args:
             ctx: Authenticated HTTP request context, supplied by the server.
@@ -1680,13 +1682,92 @@ def create_server() -> MCPServer:
             limit: Maximum execution groups to return, from 1 to 20.
 
         Returns:
-            Retained executions, newest first, with ordered entries.
+            Run summaries, newest first, with log IDs for the stored values.
 
         Raises:
             ToolError: If access is denied or the workflow is missing.
         """
-        logs = await _read(FlowLogService.get_accessible_logs(workflow_id, _user(ctx)))
-        return WorkflowLogs(runs=logs[:limit])
+        return WorkflowLogs.model_validate(
+            await _read(workflow_logs(workflow_id, limit, _user(ctx), all_errors=True))
+        )
+
+    @server.tool(
+        access="read",
+        description=(
+            "Page one stored value of a workflow log entry. Continue at `next_offset`."
+        ),
+    )
+    async def read_workflow_log(
+        ctx: Context,
+        workflow_id: Annotated[
+            _ResourceID, Field(le=2**53 - 1, description="Workflow that owns the log.")
+        ],
+        log_id: Annotated[
+            _ResourceID,
+            Field(
+                le=2**53 - 1,
+                description="Log ID from `get_workflow_logs` or `run_workflow`.",
+            ),
+        ],
+        field: Annotated[
+            Literal["retval", "bootparams", "node_data", "exc_info"],
+            Field(
+                description="Output of `output_log_id`, startup parameters of "
+                "`run_id`, or an error's node data or traceback."
+            ),
+        ] = "retval",
+        path: Annotated[
+            list[str | int] | None,
+            Field(
+                max_length=10,
+                description="Nested keys; integers index arrays, e.g. "
+                '["items", 0, "title"].',
+            ),
+        ] = None,
+        offset: Annotated[
+            int, Field(ge=0, strict=True, description="Zero-based item or character.")
+        ] = 0,
+        limit: Annotated[
+            int,
+            Field(
+                ge=1,
+                le=50,
+                strict=True,
+                description="Items per page, 1 to 50; text pages hold 4000 characters.",
+            ),
+        ] = 10,
+    ) -> WorkflowLogDetail:
+        """Read a bounded page of one value from a retained log entry.
+
+        Args:
+            ctx: Authenticated HTTP request context, supplied by the server.
+            workflow_id: Workflow that owns the log entry.
+            log_id: Entry ID returned by `get_workflow_logs`.
+            field: Stored output, startup parameters, node data or exception.
+            path: Object keys or array indexes into that value.
+            offset: Zero-based item or character offset.
+            limit: Maximum array items or object fields to return.
+
+        Returns:
+            The selected page with its total and continuation offset.
+
+        Raises:
+            ToolError: If access is denied or the entry or path is missing.
+        """
+        return WorkflowLogDetail.model_validate(
+            await _read(
+                log_detail(
+                    workflow_id,
+                    log_id,
+                    field,
+                    path or [],
+                    offset,
+                    limit,
+                    _user(ctx),
+                    text_limit=4000,
+                )
+            )
+        )
 
     @server.tool(
         access="write",
@@ -1951,8 +2032,8 @@ def create_server() -> MCPServer:
         access="read",
         description=(
             "Read a media item's local metadata, metadata issues, owning library, "
-            "visible parent/children, TV season gaps, and `app_path`. For episodes "
-            "or large collections, page with `list_media_children`."
+            "visible parent, first 20 children, TV season gaps, and `app_path`. Page "
+            "the rest of `children_total` with `list_media_children` from offset 20."
         ),
     )
     async def get_media_item(
@@ -1972,17 +2053,14 @@ def create_server() -> MCPServer:
             item_id: Media ID returned by `list_media_items` or a visible child.
 
         Returns:
-            Item details with owning library, visible relatives, local metadata
-            and observed season coverage for numbered TV episodes.
+            Item details with owning library, visible parent, first children and
+            their total, local metadata and observed season coverage for numbered
+            TV episodes.
 
         Raises:
             ToolError: If library access is denied or the item is unavailable.
         """
-        details = await _read(MediaItemService.get_details(item_id, _user(ctx)))
-        if details["lib_type"] == LibType.TV_SHOW and (
-            coverage := season_coverage(details["children"])
-        ):
-            details["season_coverage"] = coverage
+        details = await _read(media_details(item_id, _user(ctx)))
         details["app_path"] = f"{MEDIA_PATH}/{details['lib']['id']}/{details['id']}"
         return MediaDetails.model_validate(details)
 

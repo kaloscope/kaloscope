@@ -4037,6 +4037,26 @@ class MediaItemService(BaseService[MediaItem], model=MediaItem):
         return MediaItem.filter(parent_id=item_id, lib_id=library_id, visible=True)
 
     @classmethod
+    async def get_children(
+        cls, item_id: int, library_id: int, ids: list[int]
+    ) -> list[dict[str, Any]]:
+        """Dump selected visible children of an already authorized item.
+
+        Args:
+            item_id: Parent resolved through `get_accessible`.
+            library_id: Library of that parent.
+            ids: Child IDs in the order to return them.
+
+        Returns:
+            Full child records, skipping IDs that are no longer visible children.
+        """
+        rows = await cls.dump_list(
+            cls.visible_children(item_id, library_id).filter(id__in=ids),
+            exclude=cls._FLAT_EXCLUDE,
+        )
+        return sorted(rows, key=lambda row: ids.index(row["id"]))
+
+    @classmethod
     async def get_details(
         cls, id: int, user: UserInfo, *, include_children: bool = True
     ) -> dict[str, Any]:
