@@ -1,5 +1,6 @@
 """Project workflow, media, and download records into bounded assistant facts."""
 
+import re
 from bisect import bisect_right
 from collections import Counter, defaultdict
 from itertools import chain
@@ -66,6 +67,9 @@ DETAIL_FIELDS = (
     "index_error",
 )
 CHILD_SAMPLE = 10
+# complete child records in MCP details; matches the first `list_media_children` page
+DETAIL_CHILDREN = 20
+OMITTED_ERROR_IDS = 50
 EPISODE_SAMPLE = 20
 METADATA_PREVIEW_BYTES = 1200
 DOWNLOAD_FIELDS = (
@@ -276,13 +280,17 @@ async def workflow_documents(
     return result
 
 
-async def workflow_logs(workflow_id: int, limit: int, user: UserInfo) -> dict:
+async def workflow_logs(
+    workflow_id: int, limit: int, user: UserInfo, *, all_errors: bool = False
+) -> dict:
     """Summarize retained executions while preserving errors and exact output counts.
 
     Args:
         workflow_id: Workflow whose executions to inspect.
         limit: Maximum number of recent execution groups.
         user: Account with current workflow access.
+        all_errors: Time each listed error and add the log IDs of omitted ones, for
+            callers without the assistant's context budget.
 
     Returns:
         Run summaries with stable detail identifiers and omission metadata.
@@ -347,6 +355,18 @@ async def workflow_logs(workflow_id: int, limit: int, user: UserInfo) -> dict:
             }
         )
 
+        if all_errors:
+            for entry, row in zip(runs[-1]["errors"], errors, strict=True):
+                entry["at"] = row.created_at
+            if error_count > len(errors):
+                runs[-1]["omitted_error_ids"] = (
+                    await run.filter(ended_at=None)
+                    .order_by("id")
+                    .offset(len(errors))
+                    .limit(OMITTED_ERROR_IDS)
+                    .values_list("id", flat=True)
+                )
+
         if key := trial_marker(first.bootparams).get("key"):
             runs[-1]["run_key"] = key
             if key in running:
@@ -368,6 +388,24 @@ async def workflow_logs(workflow_id: int, limit: int, user: UserInfo) -> dict:
     return result
 
 
+def _error_message(exc_info: str | None) -> Any:
+    """Keep the exception itself when a stored traceback is too long to include.
+
+    Args:
+        exc_info: Formatted traceback or plain message of a failed node.
+
+    Returns:
+        The complete short text, or a truncated description whose preview starts
+        at the exception named after the last frame.
+    """
+    message = value_summary(exc_info, limit=500)
+    if exc_info is not None and isinstance(message, dict):
+        final = exc_info[exc_info.rfind('\n  File "') + 1 :]
+        if found := re.search(r"^\S", final, re.MULTILINE):
+            message["preview"] = final[found.start() :][:200]
+    return message
+
+
 def log_errors(rows: list[FlowLog]) -> list[dict]:
     """Describe failed node log rows with their stable detail identifiers.
 
@@ -384,7 +422,7 @@ def log_errors(rows: list[FlowLog]) -> list[dict]:
             "node_type": row.node_type,
             "input_handle": row.input_id,
             "code": (row.node_data or {}).get("$error"),
-            "message": value_summary(row.exc_info, limit=500),
+            "message": _error_message(row.exc_info),
         }
         for row in rows[:5]
     ]
@@ -590,6 +628,8 @@ async def log_detail(
     offset: int,
     limit: int,
     user: UserInfo,
+    *,
+    text_limit: int | None = None,
 ) -> dict:
     """Retrieve an authorized retained log value by stable identity and explicit path.
 
@@ -601,6 +641,7 @@ async def log_detail(
         offset: Page offset within the selected value.
         limit: Maximum returned items or characters.
         user: Authenticated account.
+        text_limit: Characters per page of a text value, replacing `limit`.
 
     Returns:
         A bounded detail page with source identifiers.
@@ -625,14 +666,24 @@ async def log_detail(
             else:
                 raise KeyError(key)
     except (KeyError, IndexError, TypeError):
-        raise NotFoundException from None
+        raise NotFoundException(
+            extra={
+                "guidance": "This log entry exists, but the selected field has nothing "
+                "at that path. Read a shorter path to see its keys; use integers for "
+                "array indexes."
+            }
+        ) from None
 
     return {
         "workflow_id": workflow_id,
         "log_id": log_id,
         "field": field,
         "path": path,
-        **value_page(value, offset, limit),
+        **value_page(
+            value,
+            offset,
+            text_limit if text_limit and isinstance(value, str) else limit,
+        ),
     }
 
 
@@ -958,6 +1009,35 @@ async def media_children(
             page["season_coverage"] = coverage[:CHILD_SAMPLE]
             page["omitted_seasons_on_page"] = max(0, len(coverage) - CHILD_SAMPLE)
     return page
+
+
+async def media_details(item_id: int, user: UserInfo) -> dict:
+    """Read complete item details with only the first children included.
+
+    Args:
+        item_id: Requested media item.
+        user: Account whose library permissions apply.
+
+    Returns:
+        Media service details with the first children in `media_children` order,
+        their visible total and season coverage based on all of them.
+
+    Raises:
+        NotFoundException: If the item or its visible parent is missing.
+        ForbiddenException: If the item's library is not accessible.
+    """
+    details = await MediaItemService.get_details(item_id, user, include_children=False)
+    library_id = details["lib"]["id"]
+    children = await _child_facts(item_id, library_id)
+    details["children"] = await MediaItemService.get_children(
+        item_id, library_id, [row["id"] for row in children[:DETAIL_CHILDREN]]
+    )
+    details["children_total"] = len(children)
+    if details["lib_type"] == LibType.TV_SHOW and (
+        coverage := season_coverage(children)
+    ):
+        details["season_coverage"] = coverage
+    return details
 
 
 async def media_item_details(

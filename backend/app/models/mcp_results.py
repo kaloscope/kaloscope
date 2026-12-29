@@ -560,40 +560,89 @@ class WorkflowReference(Result):
     )
 
 
-class LogEntry(Result):
-    """Describe start, node, and completion entries without changing log documents."""
+class LogError(Result):
+    """Locate one failed node; its saved data and traceback stay behind `log_id`."""
 
-    at: str | None = Field(
-        description="Entry timestamp in ISO 8601 format; null when unavailable."
+    log_id: PositiveInt = Field(
+        description="Pass to `read_workflow_log` with `node_data` or `exc_info`."
     )
-    type: str | None = Field(
-        description="`start` for execution start, `end` for completion, or the failed "
-        "node type; null when the node type was not recorded."
+    node_id: str | None
+    node_type: str | None
+    input_handle: str | None
+    code: JSONType = Field(description="Node error code, or null when not recorded.")
+    message: JSONType = Field(
+        description="Short exception details in full; longer ones are marked "
+        "`truncated` with the final exception in `preview`."
     )
-    data: JSONType = Field(
-        description="Saved node data for failure entries; null for start and end "
-        "entries."
+    at: str = Field(description="When the node failed, in ISO 8601 format.")
+
+
+class WorkflowRunSummary(Result):
+    """Summarize one retained execution without its stored values."""
+
+    run_id: PositiveInt = Field(
+        description="Log ID of the run's first entry; read its startup parameters "
+        "with `bootparams`."
     )
-    document: JSONType = Field(
-        description="Startup parameters for `start`, return value for `end`, or "
-        "exception details for a failed node. May be null when no details were "
-        "recorded."
+    started_at: str
+    ended_at: str | None
+    status: Literal[
+        "completed", "completed_with_errors", "failed", "incomplete", "running"
+    ] = Field(
+        description="`failed` means a node reported an error; the run may still have "
+        "an output or be in progress."
     )
-    error: JSONType = Field(
-        default=None,
-        description="Node error code from `data.$error`, when recorded. Usually "
-        "omitted for start/end entries; may be null for failures without an error "
-        "code.",
+    duration_ms: float | None
+    error_count: int
+    errors: list[LogError] = Field(description="First 5 node errors in order.")
+    omitted_errors: int
+    omitted_error_ids: list[PositiveInt] | None = Field(
+        default=None, description="Log IDs of up to 50 errors not listed in `errors`."
+    )
+    output_log_id: PositiveInt | None = Field(
+        description="Pass to `read_workflow_log` with `retval`; null until the run "
+        "completes."
+    )
+    output_count: int | None = Field(
+        description="Items at `output_count_path`; null for other output shapes."
+    )
+    output_count_path: list[str] | None
+    output: JSONType = Field(
+        description="Small outputs in full; larger ones are marked `truncated`."
+    )
+    run_key: str | None = Field(
+        default=None, description="Trial run key; omitted for other runs."
     )
 
 
 class WorkflowLogs(Result):
-    """Return retained execution groups with the newest run first."""
+    """Return retained execution summaries with the newest run first."""
 
-    runs: list[list[LogEntry]] = Field(
-        description="Retained executions, newest first; each contains its ordered log "
-        "entries. An empty list means no retained executions."
+    workflow_id: PositiveInt
+    runs: list[WorkflowRunSummary] = Field(
+        description="An empty list means no retained executions."
     )
+    truncated: bool = Field(description="Whether older retained runs were left out.")
+    running_trials: list[str] | None = Field(
+        default=None, description="Keys of up to 5 unfinished trial runs."
+    )
+    omitted_running_trials: int | None = None
+
+
+class WorkflowLogDetail(Result):
+    """Return one page of a value stored in a retained log entry."""
+
+    workflow_id: PositiveInt
+    log_id: PositiveInt
+    field: str
+    path: list[str | int]
+    data: JSONType = Field(
+        description="Items or characters of the value. Items marked `truncated` "
+        "need a longer `path`."
+    )
+    total: int = Field(description="Items or characters in the whole value.")
+    offset: int
+    next_offset: int | None = Field(description="Next offset, or null at the end.")
 
 
 class LibraryTrigger(GraphRef):
@@ -871,8 +920,11 @@ class MediaDetails(MediaResult):
         description="Visible parent item in the same library; null for top-level works."
     )
     children: list[MediaResult] = Field(
-        description="Visible direct children in the same library, such as episodes or "
-        "chapters."
+        description="First 20 visible direct children in the same library, such as "
+        "episodes or chapters, in `list_media_children` order."
+    )
+    children_total: int = Field(
+        description="All visible direct children, including those not in `children`."
     )
     season_coverage: list[SeasonCoverage] | None = Field(
         default=None,

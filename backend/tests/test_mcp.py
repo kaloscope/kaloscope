@@ -21,6 +21,7 @@ from sanic.models.protocol_types import TransportProtocol
 from sanic.response.types import BaseHTTPResponse
 from tortoise import Tortoise, timezone
 
+from app.core.ai.queries import workflow_logs
 from app.core.config import KaloscopeConfig
 from app.core.constants import MCP_PATH, SESSION_ID
 from app.core.dl.access import DOWNLOAD_GRANTS
@@ -62,7 +63,7 @@ from app.models.workflow_authoring import TemplateValidation
 from app.routes.mcp import dispatch
 from app.services import workflow_authoring as authoring
 from app.services.ai import AIProviderService
-from app.services.flow import FlowGraphService, FlowJobService, FlowLogService
+from app.services.flow import FlowGraphService, FlowJobService
 from app.services.mcp import MCPAccessTokenService
 from app.services.media import MediaItemService, MediaLibService
 from app.utils.json import dumps, loads
@@ -242,6 +243,7 @@ def test_catalog():
                 "probe_http_request",
                 "validate_workflow_template",
                 "get_workflow_logs",
+                "read_workflow_log",
                 "list_media_libraries",
                 "list_media_items",
                 "get_media_item",
@@ -736,7 +738,7 @@ def test_draft_repair():
                 app, "get_workflow_logs", {"workflow_id": graph_id}, token="writer"
             )
             assert (
-                logs["structuredContent"]["runs"][0][1]["error"]
+                logs["structuredContent"]["runs"][0]["errors"][0]["code"]
                 == "http_request_failed"
             )
 
@@ -887,7 +889,9 @@ def test_reads():
                 app, "get_workflow_logs", {"workflow_id": graph.id, "limit": 1}
             )
             assert not logs.get("isError")
-            assert logs["structuredContent"]["runs"][0][1]["error"] == "ai_timeout"
+            run = logs["structuredContent"]["runs"][0]
+            assert run["status"] == "failed"
+            assert run["errors"][0]["code"] == "ai_timeout"
             schemas = await call(
                 app, "list_node_types", {"node_type": "ai", "category": "schedule"}
             )
@@ -989,7 +993,7 @@ def test_workflow_results():
                 (
                     "get_workflow_logs",
                     {"workflow_id": graph.id},
-                    {"runs": await FlowLogService.get_accessible_logs(graph.id, user)},
+                    await workflow_logs(graph.id, 5, user, all_errors=True),
                 ),
                 (
                     "list_node_types",
@@ -1132,32 +1136,138 @@ def test_workflow_documents():
 
 
 def test_optional_results():
-    payload = {
-        "runs": [
-            [
-                {
-                    "at": "2026-10-18T08:00:00+00:00",
-                    "type": "start",
-                    "data": None,
-                    "document": None,
-                },
-                {
-                    "at": None,
-                    "type": "ai",
-                    "data": {"nested": [None, 1, False, 0.5]},
-                    "document": "error",
-                    "error": None,
-                    "extension": {"value": "kept"},
-                },
-            ]
-        ],
+    error = {
+        "log_id": 2,
+        "node_id": "ai",
+        "node_type": "ai",
+        "input_handle": None,
+        "code": None,
+        "message": {"nested": [None, 1, False, 0.5]},
+        "at": "2026-10-18T08:00:01+00:00",
+        "extension": {"value": "kept"},
     }
+    run = {
+        "run_id": 1,
+        "started_at": "2026-10-18T08:00:00+00:00",
+        "ended_at": None,
+        "status": "failed",
+        "duration_ms": None,
+        "error_count": 1,
+        "errors": [error],
+        "omitted_errors": 0,
+        "output_log_id": None,
+        "output_count": None,
+        "output_count_path": None,
+        "output": None,
+    }
+    payload = {"workflow_id": 1, "runs": [run], "truncated": False}
 
     result = WorkflowLogs.model_validate(payload).model_dump(mode="json")
 
     assert result == payload
-    assert "error" not in result["runs"][0][0]
-    assert result["runs"][0][1]["error"] is None
+    assert "run_key" not in result["runs"][0]
+    assert result["runs"][0]["errors"][0]["code"] is None
+
+
+def test_log_pages():
+    async def run():
+        async with application() as app:
+            graph, other = [
+                await FlowGraph.create(name=name, category="indexer", state="published")
+                for name in ("Search", "Other")
+            ]
+            started = timezone.now()
+            params = {"keyword": "Lantern"}
+            items = [{"title": f"Release {n}", "text": "x" * 3000} for n in range(60)]
+            errors = [
+                await FlowLog.create(
+                    graph=graph,
+                    started_at=started,
+                    bootparams=params,
+                    node_id=f"http-{n}",
+                    node_type="http",
+                    node_data={"$error": "http_request_failed", "body": "b" * 3000},
+                    exc_info="Traceback (most recent call last):\n"
+                    + '  File "http.py", line 1, in execute\n    send()\n' * 100
+                    + f"ConnectError: attempt {n} failed\n",
+                )
+                for n in range(8)
+            ]
+            output = await FlowLog.create(
+                graph=graph,
+                started_at=started,
+                ended_at=started + timedelta(seconds=2),
+                bootparams=params,
+                retval={"items": items},
+            )
+
+            async def read(**arguments):
+                result = await call(
+                    app, "read_workflow_log", {"workflow_id": graph.id, **arguments}
+                )
+                assert not result.get("isError"), result
+                return result["structuredContent"]
+
+            logs = await call(app, "get_workflow_logs", {"workflow_id": graph.id})
+            summary = logs["structuredContent"]["runs"][0]
+            assert len(dumps(logs["structuredContent"])) < 8000
+            assert summary["error_count"] == 8 and summary["omitted_errors"] == 3
+            assert [row["log_id"] for row in summary["errors"]] == [
+                row.id for row in errors[:5]
+            ]
+            assert summary["omitted_error_ids"] == [row.id for row in errors[5:]]
+            message = summary["errors"][1]["message"]
+            assert message["truncated"]
+            assert message["preview"] == "ConnectError: attempt 1 failed\n"
+            assert summary["errors"][1]["at"] == loads(dumps(errors[1].created_at))
+            assert summary["output_log_id"] == output.id
+            assert summary["output_count"] == 60
+
+            # every stored value stays readable from the IDs in the summary
+            started_with = await read(log_id=summary["run_id"], field="bootparams")
+            assert started_with["data"] == params
+            last = summary["omitted_error_ids"][-1]
+            data = await read(log_id=last, field="node_data", path=["$error"])
+            assert data["data"] == "http_request_failed"
+            text, offset = "", 0
+            while offset is not None:
+                page = await read(log_id=last, field="exc_info", offset=offset)
+                text, offset = text + page["data"], page["next_offset"]
+            assert text == errors[-1].exc_info
+
+            found = {"log_id": output.id, "path": ["items"]}
+            page = await read(**found, offset=50, limit=50)
+            assert (page["total"], page["next_offset"]) == (60, None)
+            assert len(page["data"]) == 10 and page["data"][0]["truncated"]
+            assert (await read(**found))["next_offset"] == 10
+            title = await read(log_id=output.id, path=["items", 59, "title"])
+            assert title["data"] == "Release 59"
+
+            for arguments, reason in (
+                ({"workflow_id": other.id, "log_id": output.id}, "not found"),
+                ({"workflow_id": graph.id, "log_id": 9999}, "not found"),
+                # a wrong path must not send the client looking for other IDs
+                (
+                    {
+                        "workflow_id": graph.id,
+                        "log_id": output.id,
+                        "path": ["items", "0"],
+                    },
+                    "integers for array indexes",
+                ),
+            ):
+                missing = await call(app, "read_workflow_log", arguments)
+                assert missing["isError"]
+                assert reason in missing["content"][0]["text"]
+            with pytest.raises(ForbiddenException):
+                await call(
+                    app,
+                    "read_workflow_log",
+                    {"workflow_id": graph.id, "log_id": output.id},
+                    token="reader",
+                )
+
+    asyncio.run(run())
 
 
 def test_invalid_result(monkeypatch):
@@ -1236,6 +1346,7 @@ def test_media_results(tmp_path, lib_type):
                     {"item_id": item.id},
                     {
                         **await MediaItemService.get_details(item.id, user),
+                        "children_total": 1,
                         "app_path": f"/medialibs/{lib.id}/{item.id}",
                     },
                 ),
@@ -1247,6 +1358,61 @@ def test_media_results(tmp_path, lib_type):
                 assert result["structuredContent"] == loads(dumps(expected))
             listed = await call(app, "list_media_items", token="admin")
             assert isinstance(listed["structuredContent"]["items"][0]["rating"], str)
+
+    asyncio.run(run())
+
+
+def test_child_limit(tmp_path):
+    async def run():
+        async with application() as app:
+            lib = await MediaLib.create(
+                name="Series", dir=str(tmp_path), lib_type="tv_show", priority=1
+            )
+            show = await MediaItem.create(
+                lib=lib, name="Show", dir=lib.dir, path=f"{lib.dir}/Show"
+            )
+            # the database alone returns the newest record, so the last episode, first
+            numbers = [n for n in range(1, 27) if n not in {5, 23}]
+            for episode in (None, *numbers):
+                await MediaItem.create(
+                    lib=lib,
+                    parent=show,
+                    name=f"E{episode}",
+                    dir=show.path,
+                    path=f"{show.path}/{episode}",
+                    season=1,
+                    episode=episode,
+                )
+            await MediaItem.create(
+                lib=lib,
+                parent=show,
+                name="Hidden",
+                dir=show.path,
+                path=f"{show.path}/hidden",
+                visible=False,
+            )
+
+            result = await call(app, "get_media_item", {"item_id": show.id})
+            rest = await call(
+                app, "list_media_children", {"item_id": show.id, "offset": 20}
+            )
+
+            details = result["structuredContent"]
+            assert [row["episode"] for row in details["children"]] == [
+                *range(1, 5),
+                *range(6, 22),
+            ]
+            assert details["children"][0]["path"] == f"{show.path}/1"
+            assert details["children_total"] == 25
+            assert details["season_coverage"][0]["last_episode"] == 26
+            assert details["season_coverage"][0]["gaps"] == [5, 23]
+            assert [row["episode"] for row in rest["structuredContent"]["data"]] == [
+                22,
+                24,
+                25,
+                26,
+                None,
+            ]
 
     asyncio.run(run())
 
@@ -1284,6 +1450,11 @@ def test_concurrent_accounts():
         ("get_workflow", {"workflow_id": True}),
         ("get_workflow", {"workflow_id": "../admin"}),
         ("get_workflow_logs", {"workflow_id": 1, "limit": 21}),
+        ("read_workflow_log", {"workflow_id": 1, "log_id": 0}),
+        ("read_workflow_log", {"workflow_id": 1, "log_id": 2**53}),
+        ("read_workflow_log", {"workflow_id": 1, "log_id": 1, "limit": 51}),
+        ("read_workflow_log", {"workflow_id": 1, "log_id": 1, "field": "graph_id"}),
+        ("read_workflow_log", {"workflow_id": 1, "log_id": 1, "path": [0] * 11}),
         ("list_media_items", {"library_id": True}),
         ("list_media_items", {"page_size": 101}),
         ("get_media_item", {"item_id": 0}),
